@@ -24,13 +24,21 @@ BOT_TOKEN = os.getenv('BOT_TOKEN')
 MONGO_URI = os.getenv('MONGO_URI')
 ADMIN_ID = int(os.getenv('ADMIN_ID'))
 UPI_ID = os.getenv('UPI_ID')
-CONTACT_USERNAME = os.getenv('CONTACT_USERNAME')
+CONTACT_USERNAME = (os.getenv('CONTACT_USERNAME') or '').lstrip('@')
 
 bot = telebot.TeleBot(BOT_TOKEN)
 client = MongoClient(MONGO_URI)
 db = client['sub_management']
 channels_col = db['channels']
 users_col = db['users']
+
+def format_duration(mins):
+    m = int(mins)
+    if m < 60:
+        return f"{m} Min"
+    elif m < 1440:
+        return f"{m // 60} Hours"
+    return f"{m // 1440} Days"
 
 # --- ADMIN LOGIC ---
 
@@ -46,9 +54,8 @@ def start_handler(message):
             ch_data = channels_col.find_one({"channel_id": ch_id})
             if ch_data:
                 markup = InlineKeyboardMarkup()
-                # Display Dynamic Plans
                 for p_time, p_price in ch_data['plans'].items():
-                    label = f"{p_time} Min" if int(p_time) < 60 else f"{int(p_time)//1440} Days"
+                    label = format_duration(p_time)
                     markup.add(InlineKeyboardButton(f"💳 {label} - ₹{p_price}", callback_data=f"select_{ch_id}_{p_time}"))
                 
                 markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
@@ -67,7 +74,6 @@ def start_handler(message):
 @bot.message_handler(commands=['channels'], func=lambda m: m.from_user.id == ADMIN_ID)
 def list_channels(message):
     markup = InlineKeyboardMarkup()
-    # Fetch all channels managed by this admin
     cursor = channels_col.find({"admin_id": ADMIN_ID})
     count = 0
     for ch in cursor:
@@ -86,7 +92,6 @@ def add_channel_start(message):
     msg = bot.send_message(ADMIN_ID, "Please ensure the bot is an Admin in your channel, then FORWARD any message from that channel here.")
     bot.register_next_step_handler(msg, get_plans)
 
-# Callback for Add New button
 @bot.callback_query_handler(func=lambda call: call.data == "add_new")
 def cb_add_new(call):
     bot.answer_callback_query(call.id)
@@ -122,61 +127,115 @@ def finalize_channel(message, ch_id, ch_name):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('select_'))
 def user_pays(call):
+    bot.answer_callback_query(call.id)
     _, ch_id, mins = call.data.split('_')
     ch_data = channels_col.find_one({"channel_id": int(ch_id)})
     price = ch_data['plans'][mins]
+    label = format_duration(mins)
     
     qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=upi://pay?pa={UPI_ID}%26am={price}%26cu=INR"
     
     markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("📸 Send Screenshot (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}"))
     markup.add(InlineKeyboardButton("✅ I Have Paid", callback_data=f"paid_{ch_id}_{mins}"))
-    markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
     
-    bot.send_photo(call.message.chat.id, qr_url, 
-                   caption=f"Plan: {mins} Minutes\nPrice: ₹{price}\nUPI ID: `{UPI_ID}`\n\nPlease complete the payment and click 'I Have Paid'.", 
-                   reply_markup=markup, parse_mode="Markdown")
+    caption = (
+        f"📦 *Plan:* {label}\n"
+        f"💰 *Price:* ₹{price}\n"
+        f"📲 *UPI ID:* `{UPI_ID}`\n\n"
+        "📌 *Payment Steps:*\n"
+        "1️⃣ Scan the QR code or pay on the UPI ID above.\n"
+        "2️⃣ Send your payment screenshot to Admin DM using the button below.\n"
+        "3️⃣ Click *'✅ I Have Paid'* below for approval."
+    )
+    
+    bot.send_photo(call.message.chat.id, qr_url, caption=caption, reply_markup=markup, parse_mode="Markdown")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('paid_'))
 def admin_notify(call):
+    bot.answer_callback_query(call.id)
     _, ch_id, mins = call.data.split('_')
     user = call.from_user
     ch_data = channels_col.find_one({"channel_id": int(ch_id)})
     price = ch_data['plans'][mins]
+    label = format_duration(mins)
+    uname = f"@{user.username}" if user.username else "No Username"
     
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton("✅ Approve", callback_data=f"app_{user.id}_{ch_id}_{mins}"))
     markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"rej_{user.id}"))
     
-    bot.send_message(ADMIN_ID, f"🔔 *Payment Verification Required!*\n\nUser: {user.first_name}\nChannel: {ch_data['name']}\nPlan: {mins} Mins\nPrice: ₹{price}", 
-                     reply_markup=markup, parse_mode="Markdown")
+    bot.send_message(
+        ADMIN_ID,
+        f"🔔 Payment Verification Required!\n\n"
+        f"👤 User: {user.first_name} ({uname})\n"
+        f"🆔 User ID: {user.id}\n"
+        f"📢 Channel: {ch_data['name']}\n"
+        f"📦 Plan: {label}\n"
+        f"💰 Price: ₹{price}\n\n"
+        f"Check your DM for their payment screenshot, then Approve or Reject:",
+        reply_markup=markup
+    )
     
-    u_markup = InlineKeyboardMarkup().add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
-    bot.send_message(call.message.chat.id, "✅ Your payment request has been sent. Please wait for Admin approval.", reply_markup=u_markup)
+    u_markup = InlineKeyboardMarkup().add(
+        InlineKeyboardButton("📸 Send Screenshot (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}")
+    )
+    bot.send_message(
+        call.message.chat.id,
+        "✅ Your payment request has been sent!\n\n"
+        "📸 Please send your payment screenshot to Admin DM using the button below.\n\n"
+        "Once verified, your VIP channel invite link will be sent here automatically.",
+        reply_markup=u_markup
+    )
 
 # --- APPROVAL & EXPIRY ---
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('app_'))
 def approve_now(call):
+    bot.answer_callback_query(call.id)
     _, u_id, ch_id, mins = call.data.split('_')
     u_id, ch_id, mins = int(u_id), int(ch_id), int(mins)
+    label = format_duration(mins)
     
     try:
         expiry_datetime = datetime.now() + timedelta(minutes=mins)
         expiry_ts = int(expiry_datetime.timestamp())
 
-        # Link expires when sub ends
         link = bot.create_chat_invite_link(ch_id, member_limit=1, expire_date=expiry_ts)
-        
         users_col.update_one({"user_id": u_id, "channel_id": ch_id}, {"$set": {"expiry": expiry_datetime.timestamp()}}, upsert=True)
         
-        bot.send_message(u_id, f"🥳 *Payment Approved!*\n\nSubscription: {mins} Minutes\n\nJoin Link: {link.invite_link}\n\n⚠️ Note: This link and your access will expire in {mins} minutes.", parse_mode="Markdown")
-        bot.edit_message_text(f"✅ Approved user {u_id} for {mins} mins.", call.message.chat.id, call.message.message_id)
+        bot.send_message(
+            u_id,
+            f"🥳 Payment Approved!\n\n"
+            f"📦 Subscription: {label}\n\n"
+            f"🔗 Join Link: {link.invite_link}\n\n"
+            f"⚠️ Note: This link is for one-time use and your access will expire in {label}."
+        )
+        bot.edit_message_text(f"✅ Approved user {u_id} for {label}.", call.message.chat.id, call.message.message_id)
         
+    except Exception as e:
+        bot.send_message(ADMIN_ID, f"❌ Error: {e}")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('rej_'))
+def reject_now(call):
+    bot.answer_callback_query(call.id)
+    u_id = int(call.data.split('_')[1])
+    try:
+        u_markup = InlineKeyboardMarkup().add(
+            InlineKeyboardButton("📸 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")
+        )
+        bot.send_message(
+            u_id,
+            "❌ Your payment could not be verified. Please send a clear payment screenshot to Admin DM.",
+            reply_markup=u_markup
+        )
+        bot.edit_message_text(f"❌ Rejected payment for user {u_id}.", call.message.chat.id, call.message.message_id)
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Error: {e}")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('manage_'))
 def manage_ch(call):
+    bot.answer_callback_query(call.id)
     ch_id = int(call.data.split('_')[1])
     ch_data = channels_col.find_one({"channel_id": ch_id})
     bot_username = bot.get_me().username
@@ -212,3 +271,4 @@ if __name__ == '__main__':
     bot.remove_webhook()
     print("Bot is running...")
     bot.infinity_polling(timeout=20, long_polling_timeout=10)
+    
