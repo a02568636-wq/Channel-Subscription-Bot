@@ -55,6 +55,13 @@ def get_user_batch_pricing(user_id):
     active_subs = list(users_col.find({"user_id": user_id, "expiry": {"$gt": now}}))
     max_mins = 0
     for sub in active_subs:
+        try:
+            member = bot.get_chat_member(sub["channel_id"], user_id)
+            if member.status not in ("member", "administrator", "creator"):
+                continue
+        except:
+            continue
+
         m = int(sub.get("plan_mins", 0))
         if m > max_mins:
             max_mins = m
@@ -301,7 +308,7 @@ def admin_notify(call):
         parse_mode="HTML"
     )
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('app_'))
+@bot.callback_query_handler(func=lambda call: call.data.startswith('app_') and call.from_user.id == ADMIN_ID)
 def approve_now(call):
     bot.answer_callback_query(call.id)
     _, u_id, ch_id, mins = call.data.split('_')
@@ -309,6 +316,11 @@ def approve_now(call):
     label = format_duration(mins)
 
     try:
+        try:
+            bot.unban_chat_member(ch_id, u_id, only_if_banned=True)
+        except:
+            pass
+
         expiry_datetime = datetime.now() + timedelta(minutes=mins)
         expiry_ts = int(expiry_datetime.timestamp())
 
@@ -332,7 +344,7 @@ def approve_now(call):
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Error: {e}")
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('rej_'))
+@bot.callback_query_handler(func=lambda call: call.data.startswith('rej_') and call.from_user.id == ADMIN_ID)
 def reject_now(call):
     bot.answer_callback_query(call.id)
     u_id = int(call.data.split('_')[1])
@@ -647,7 +659,8 @@ def cb_ep_reject(call):
         bot.edit_message_text(f"❌ Rejected episode payment for user {u_id}.", call.message.chat.id, call.message.message_id)
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Error: {e}")
-        # --- ADMIN STATE HANDLERS (FOR /addep) ---
+
+# --- ADMIN STATE HANDLERS (FOR /addep) ---
 
 @bot.message_handler(
     func=lambda m: m.from_user.id == ADMIN_ID and ADMIN_ID in admin_states and not (m.text or '').startswith('/'),
