@@ -35,9 +35,25 @@ channels_col = db['channels']
 users_col = db['users']
 series_col = db['series']
 batches_col = db['batches']
+ep_requests_col = db['ep_requests']
 
 admin_states = {}
 state_lock = Lock()
+
+# --- PLAN TIER CONFIG (Single place to edit pricing & limits) ---
+NON_VIP_BATCH_PRICE = 59
+
+def get_tier_config(plan_mins):
+    m = int(plan_mins or 0)
+    if m >= 525600:
+        return {"plan_name": "365 Days VIP", "price": 6, "per_ep": 2, "limit": None}   # Unlimited
+    elif m >= 129600:
+        return {"plan_name": "90 Days VIP", "price": 15, "per_ep": 5, "limit": 15}
+    elif m >= 43200:
+        return {"plan_name": "30 Days VIP", "price": 27, "per_ep": 9, "limit": 8}
+    elif m >= 10080:
+        return {"plan_name": "7 Days VIP", "price": 36, "per_ep": 12, "limit": 3}
+    return {"plan_name": "Non-VIP", "price": NON_VIP_BATCH_PRICE, "per_ep": None, "limit": 0}
 
 def esc(text):
     return html.escape(str(text or ""))
@@ -50,10 +66,20 @@ def format_duration(mins):
         return f"{m // 60} Hours"
     return f"{m // 1440} Days"
 
-def get_user_batch_pricing(user_id):
+def format_quota_line(info):
+    if not info["is_vip"]:
+        return ""
+    if info["limit"] is None:
+        return "🎟 <b>Discounted Batches Left:</b> Unlimited ♾️\n"
+    pending_note = f" ({info['pending']} pending)" if info["pending"] > 0 else ""
+    return f"🎟 <b>Discounted Batches Left:</b> {info['remaining']}/{info['limit']}{pending_note}\n"
+
+def get_user_batch_info(user_id):
     now = datetime.now().timestamp()
     active_subs = list(users_col.find({"user_id": user_id, "expiry": {"$gt": now}}))
+    best_sub = None
     max_mins = 0
+
     for sub in active_subs:
         try:
             member = bot.get_chat_member(sub["channel_id"], user_id)
@@ -65,17 +91,102 @@ def get_user_batch_pricing(user_id):
         m = int(sub.get("plan_mins", 0))
         if m > max_mins:
             max_mins = m
+            best_sub = sub
 
-    if max_mins >= 525600:
-        return 6, "365 Days VIP (₹2/ep)"
-    elif max_mins >= 129600:
-        return 15, "90 Days VIP (₹5/ep)"
-    elif max_mins >= 43200:
-        return 27, "30 Days VIP (₹9/ep)"
-    elif max_mins >= 10080:
-        return 36, "7 Days VIP (₹12/ep)"
-    else:
-        return 59, "Non-VIP"
+    first_ch = channels_col.find_one({})
+    fallback_ch_id = first_ch["channel_id"] if first_ch else None
+
+    if not best_sub or max_mins < 10080:
+        return {
+            "is_vip": False,
+            "is_discounted": False,
+            "quota_exhausted": False,
+            "price": NON_VIP_BATCH_PRICE,
+            "tier_label": "Non-VIP",
+            "plan_name": "Non-VIP",
+            "limit": 0,
+            "used": 0,
+            "pending": 0,
+            "remaining": 0,
+            "sub_id": None,
+            "cycle_id": None,
+            "channel_id": fallback_ch_id
+        }
+
+    # Ensure legacy VIP docs also have cycle_id & discounted_batches_used
+    cycle_id = best_sub.get("cycle_id")
+    if not cycle_id:
+        cycle_id = uuid.uuid4().hex[:8]
+        users_col.update_one(
+            {"_id": best_sub["_id"]},
+            {"$set": {
+                "cycle_id": cycle_id,
+                "discounted_batches_used": int(best_sub.get("discounted_batches_used", 0))
+            }}
+        )
+
+    cfg = get_tier_config(max_mins)
+    limit = cfg["limit"]
+    approved_used = int(best_sub.get("discounted_batches_used", 0))
+    pending_count = ep_requests_col.count_documents({
+        "user_id": user_id,
+        "sub_id": best_sub["_id"],
+        "cycle_id": cycle_id,
+        "is_discounted": True,
+        "status": "pending"
+    })
+
+    if limit is None:
+        return {
+            "is_vip": True,
+            "is_discounted": True,
+            "quota_exhausted": False,
+            "price": cfg["price"],
+            "tier_label": f"{cfg['plan_name']} (₹{cfg['per_ep']}/ep)",
+            "plan_name": cfg["plan_name"],
+            "limit": None,
+            "used": approved_used,
+            "pending": pending_count,
+            "remaining": None,
+            "sub_id": best_sub["_id"],
+            "cycle_id": cycle_id,
+            "channel_id": best_sub["channel_id"]
+        }
+
+    remaining = max(0, limit - (approved_used + pending_count))
+    if remaining > 0:
+        return {
+            "is_vip": True,
+            "is_discounted": True,
+            "quota_exhausted": False,
+            "price": cfg["price"],
+            "tier_label": f"{cfg['plan_name']} (₹{cfg['per_ep']}/ep)",
+            "plan_name": cfg["plan_name"],
+            "limit": limit,
+            "used": approved_used,
+            "pending": pending_count,
+            "remaining": remaining,
+            "sub_id": best_sub["_id"],
+            "cycle_id": cycle_id,
+            "channel_id": best_sub["channel_id"]
+        }
+
+    # Discount quota reached -> switch to Non-VIP price & show upgrade option
+    return {
+        "is_vip": True,
+        "is_discounted": False,
+        "quota_exhausted": True,
+        "price": NON_VIP_BATCH_PRICE,
+        "tier_label": f"{cfg['plan_name']} (Discount Limit Reached)",
+        "plan_name": cfg["plan_name"],
+        "limit": limit,
+        "used": approved_used,
+        "pending": pending_count,
+        "remaining": 0,
+        "sub_id": best_sub["_id"],
+        "cycle_id": cycle_id,
+        "channel_id": best_sub["channel_id"]
+    }
 
 def send_vip_plans(chat_id, ch_id):
     ch_data = channels_col.find_one({"channel_id": int(ch_id)})
@@ -84,17 +195,27 @@ def send_vip_plans(chat_id, ch_id):
         return
 
     markup = InlineKeyboardMarkup()
-    for p_time, p_price in ch_data['plans'].items():
+    sorted_plans = sorted(ch_data['plans'].items(), key=lambda item: int(item[0]))
+    for p_time, p_price in sorted_plans:
         label = format_duration(p_time)
-        markup.add(InlineKeyboardButton(f"💳 {label} - ₹{p_price}", callback_data=f"select_{ch_id}_{p_time}"))
+        if int(p_time) >= 525600:
+            btn_text = f"👑 {label} - ₹{p_price} (Best Value)"
+        else:
+            btn_text = f"💳 {label} - ₹{p_price}"
+        markup.add(InlineKeyboardButton(btn_text, callback_data=f"select_{ch_id}_{p_time}"))
 
     markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes (3-Ep Batch)", callback_data="ep_menu"))
     markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
 
     bot.send_message(
         chat_id,
-        f"Welcome!\n\nYou are joining: <b>{esc(ch_data['name'])}</b>.\n\n"
-        f"Select a VIP subscription plan below, or tap <b>Buy Extra Episodes</b> for advance 3-episode packs:",
+        f"👑 <b>Welcome to {esc(ch_data['name'])}!</b>\n\n"
+        f"🎬 <b>VIP Extra 3-Episode Batch Benefits:</b>\n"
+        f"• <b>7 Days VIP</b> — ₹36/batch (Max 3 Batches)\n"
+        f"• <b>30 Days VIP</b> — ₹27/batch (Max 8 Batches)\n"
+        f"• <b>90 Days VIP</b> — ₹15/batch (Max 15 Batches)\n"
+        f"• <b>365 Days VIP</b> — ₹6/batch (Unlimited ♾️)\n\n"
+        f"👇 Select a VIP plan below, or tap <b>Buy Extra Episodes</b>:",
         reply_markup=markup,
         parse_mode="HTML"
     )
@@ -250,6 +371,14 @@ def user_pays(call):
     ch_data = channels_col.find_one({"channel_id": int(ch_id)})
     price = ch_data['plans'][mins]
     label = format_duration(mins)
+    cfg = get_tier_config(mins)
+
+    if cfg["limit"] is None:
+        batch_perk = f"₹{cfg['price']}/batch (Unlimited ♾️)"
+    elif cfg["limit"] > 0:
+        batch_perk = f"₹{cfg['price']}/batch (Max {cfg['limit']} Batches)"
+    else:
+        batch_perk = f"₹{NON_VIP_BATCH_PRICE}/batch"
 
     qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=upi://pay?pa={UPI_ID}%26am={price}%26cu=INR"
 
@@ -258,8 +387,9 @@ def user_pays(call):
     markup.add(InlineKeyboardButton("✅ I Have Paid", callback_data=f"paid_{ch_id}_{mins}"))
 
     caption = (
-        f"📦 <b>Plan:</b> {esc(label)}\n"
+        f"📦 <b>Plan:</b> {esc(label)} VIP\n"
         f"💰 <b>Price:</b> ₹{esc(price)}\n"
+        f"🎟 <b>Extra Batch Perk:</b> {esc(batch_perk)}\n"
         f"📲 <b>UPI ID:</b> <code>{esc(UPI_ID)}</code>\n\n"
         f"📌 <b>Payment Steps:</b>\n"
         f"1️⃣ Scan the QR code or pay on the UPI ID above.\n"
@@ -314,6 +444,7 @@ def approve_now(call):
     _, u_id, ch_id, mins = call.data.split('_')
     u_id, ch_id, mins = int(u_id), int(ch_id), int(mins)
     label = format_duration(mins)
+    cfg = get_tier_config(mins)
 
     try:
         try:
@@ -323,23 +454,38 @@ def approve_now(call):
 
         expiry_datetime = datetime.now() + timedelta(minutes=mins)
         expiry_ts = int(expiry_datetime.timestamp())
+        new_cycle_id = uuid.uuid4().hex[:8]
 
         link = bot.create_chat_invite_link(ch_id, member_limit=1, expire_date=expiry_ts)
         users_col.update_one(
             {"user_id": u_id, "channel_id": ch_id},
-            {"$set": {"expiry": expiry_datetime.timestamp(), "plan_mins": mins}},
+            {"$set": {
+                "expiry": expiry_datetime.timestamp(),
+                "plan_mins": mins,
+                "discounted_batches_used": 0,
+                "cycle_id": new_cycle_id
+            }},
             upsert=True
         )
+
+        if cfg["limit"] is None:
+            quota_msg = f"🎟 <b>Extra Batch Benefit:</b> ₹{cfg['price']}/batch (Unlimited ♾️)\n\n"
+        elif cfg["limit"] > 0:
+            quota_msg = f"🎟 <b>Extra Batch Benefit:</b> ₹{cfg['price']}/batch (Max {cfg['limit']} Batches)\n\n"
+        else:
+            quota_msg = ""
 
         bot.send_message(
             u_id,
             f"🥳 <b>Payment Approved!</b>\n\n"
-            f"📦 Subscription: {esc(label)}\n\n"
-            f"🔗 Join Link: {link.invite_link}\n\n"
-            f"⚠️ Note: This link is for one-time use and your access will expire in {esc(label)}.",
+            f"📦 <b>Subscription:</b> {esc(label)} VIP\n"
+            f"{quota_msg}"
+            f"🔗 <b>Join Link:</b> {link.invite_link}\n\n"
+            f"⚠️ Note: This link is for one-time use and your access will expire in {esc(label)}. "
+            f"(If you are already in the channel, your upgraded plan &amp; batch quota are now active!)",
             parse_mode="HTML"
         )
-        bot.edit_message_text(f"✅ Approved VIP user {u_id} for {label}.", call.message.chat.id, call.message.message_id)
+        bot.edit_message_text(f"✅ Approved VIP user {u_id} for {label} (Batch quota reset).", call.message.chat.id, call.message.message_id)
 
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Error: {e}")
@@ -465,7 +611,7 @@ def cb_delete_series(call):
 # --- USER: BUY EXTRA EPISODES FLOW ---
 
 def show_series_menu(chat_id, user_id, edit_msg_id=None):
-    price, tier_label = get_user_batch_pricing(user_id)
+    info = get_user_batch_info(user_id)
     series_list = list(series_col.find({}))
 
     markup = InlineKeyboardMarkup()
@@ -483,12 +629,26 @@ def show_series_menu(chat_id, user_id, edit_msg_id=None):
             bot.send_message(chat_id, text, parse_mode="HTML")
         return
 
-    vip_tip = "\n💡 <i>Tip: Join VIP Membership to get 3-episode batches starting from just ₹6!</i>" if price == 59 else ""
+    if info["channel_id"]:
+        if info["quota_exhausted"]:
+            markup.add(InlineKeyboardButton("⬆️ Upgrade VIP Plan (Unlock More Batches)", callback_data=f"vip_menu_{info['channel_id']}"))
+        elif not info["is_vip"]:
+            markup.add(InlineKeyboardButton("👑 Join VIP for Heavy Discount", callback_data=f"vip_menu_{info['channel_id']}"))
+
+    quota_line = format_quota_line(info)
+    if info["quota_exhausted"]:
+        tip_line = "\n⚠️ <i>Your discounted batch limit for this plan is used up. Buy at ₹59 or upgrade your VIP plan for more discounted batches!</i>"
+    elif not info["is_vip"]:
+        tip_line = "\n💡 <i>Tip: Join VIP Membership to get 3-episode batches starting from just ₹6!</i>"
+    else:
+        tip_line = ""
+
     text = (
         f"🎬 <b>Buy Extra Episodes (3-Episode Batches)</b>\n\n"
-        f"🏷 <b>Your Plan:</b> {esc(tier_label)}\n"
-        f"💰 <b>Your Price:</b> ₹{price} per 3-Episode Batch"
-        f"{vip_tip}\n\n"
+        f"🏷 <b>Your Plan:</b> {esc(info['tier_label'])}\n"
+        f"{quota_line}"
+        f"💰 <b>Your Price:</b> ₹{info['price']} per 3-Episode Batch"
+        f"{tip_line}\n\n"
         f"👇 Select a Series below:"
     )
 
@@ -516,17 +676,21 @@ def cb_select_series(call):
         bot.send_message(call.message.chat.id, "❌ Series not found.")
         return
 
-    price, tier_label = get_user_batch_pricing(call.from_user.id)
+    info = get_user_batch_info(call.from_user.id)
     batches = list(batches_col.find({"series_id": s_id}))
 
     markup = InlineKeyboardMarkup()
     for b in batches:
-        markup.add(InlineKeyboardButton(f"📦 {b['batch_name']} — ₹{price}", callback_data=f"epb_{b['batch_id']}"))
+        markup.add(InlineKeyboardButton(f"📦 {b['batch_name']} — ₹{info['price']}", callback_data=f"epb_{b['batch_id']}"))
+    if info["quota_exhausted"] and info["channel_id"]:
+        markup.add(InlineKeyboardButton("⬆️ Upgrade VIP Plan", callback_data=f"vip_menu_{info['channel_id']}"))
     markup.add(InlineKeyboardButton("⬅️ Back to Series", callback_data="ep_menu_back"))
 
+    quota_line = format_quota_line(info)
     bot.edit_message_text(
         f"📺 <b>Series:</b> {esc(s_data['name'])}\n"
-        f"🏷 <b>Your Tier:</b> {esc(tier_label)}\n\n"
+        f"🏷 <b>Your Tier:</b> {esc(info['tier_label'])}\n"
+        f"{quota_line}\n"
         f"👇 Select a 3-Episode Batch to buy:",
         call.message.chat.id,
         call.message.message_id,
@@ -543,17 +707,22 @@ def cb_buy_batch(call):
         bot.send_message(call.message.chat.id, "❌ This episode batch is no longer available.")
         return
 
-    price, tier_label = get_user_batch_pricing(call.from_user.id)
+    info = get_user_batch_info(call.from_user.id)
+    price = info["price"]
     qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=upi://pay?pa={UPI_ID}%26am={price}%26cu=INR"
 
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton("📸 Send Screenshot (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}"))
-    markup.add(InlineKeyboardButton("✅ I Have Paid", callback_data=f"eppaid_{b_id}"))
+    markup.add(InlineKeyboardButton("✅ I Have Paid", callback_data=f"eppaid_{b_id}_{price}"))
+    if info["quota_exhausted"] and info["channel_id"]:
+        markup.add(InlineKeyboardButton("⬆️ Upgrade VIP for Discount", callback_data=f"vip_menu_{info['channel_id']}"))
 
+    quota_line = format_quota_line(info)
     caption = (
         f"📺 <b>Series:</b> {esc(b_data['series_name'])}\n"
         f"📦 <b>Batch:</b> {esc(b_data['batch_name'])} (3 Episodes)\n"
-        f"🏷 <b>Your Plan:</b> {esc(tier_label)}\n"
+        f"🏷 <b>Your Plan:</b> {esc(info['tier_label'])}\n"
+        f"{quota_line}"
         f"💰 <b>Price:</b> ₹{price}\n"
         f"📲 <b>UPI ID:</b> <code>{esc(UPI_ID)}</code>\n\n"
         f"📌 <b>Payment Steps:</b>\n"
@@ -567,29 +736,91 @@ def cb_buy_batch(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith('eppaid_'))
 def cb_ep_paid(call):
     bot.answer_callback_query(call.id)
-    b_id = call.data.split('_')[1]
+    parts = call.data.split('_')
+    b_id = parts[1]
+    quoted_price = int(parts[2]) if len(parts) > 2 else None
+
     b_data = batches_col.find_one({"batch_id": b_id})
     if not b_data:
         bot.send_message(call.message.chat.id, "❌ Batch not found.")
         return
 
     user = call.from_user
-    price, tier_label = get_user_batch_pricing(user.id)
+
+    # Prevent duplicate pending requests for the same batch
+    existing_pending = ep_requests_col.find_one({
+        "user_id": user.id,
+        "batch_id": b_id,
+        "status": "pending"
+    })
+    if existing_pending:
+        bot.send_message(
+            call.message.chat.id,
+            "⏳ Your payment request for this batch is already pending verification. Please wait for Admin approval."
+        )
+        return
+
+    info = get_user_batch_info(user.id)
+
+    # Block bypass if discounted slots ran out after old QR was opened
+    if quoted_price is not None and quoted_price != info["price"]:
+        warn_markup = InlineKeyboardMarkup()
+        if info["channel_id"]:
+            warn_markup.add(InlineKeyboardButton("⬆️ Upgrade VIP Plan", callback_data=f"vip_menu_{info['channel_id']}"))
+        warn_markup.add(InlineKeyboardButton("🎬 Back to Extra Episodes", callback_data="ep_menu"))
+        bot.send_message(
+            call.message.chat.id,
+            f"⚠️ <b>Price Updated!</b>\n\n"
+            f"Your discounted batch quota is now full (or your VIP status changed). "
+            f"Current price for this batch is <b>₹{info['price']}</b>.\n\n"
+            f"Please select the batch again to get the updated QR code, or upgrade your VIP plan for more discounted batches.",
+            reply_markup=warn_markup,
+            parse_mode="HTML"
+        )
+        return
+
+    req_id = uuid.uuid4().hex[:10]
+    ep_requests_col.insert_one({
+        "req_id": req_id,
+        "user_id": user.id,
+        "batch_id": b_id,
+        "series_name": b_data['series_name'],
+        "batch_name": b_data['batch_name'],
+        "price": info["price"],
+        "tier_label": info["tier_label"],
+        "is_discounted": info["is_discounted"],
+        "sub_id": info["sub_id"],
+        "cycle_id": info["cycle_id"],
+        "status": "pending",
+        "created_at": datetime.now().timestamp()
+    })
+
     uname = f"@{user.username}" if user.username else "No Username"
+    if info["is_discounted"]:
+        if info["limit"] is None:
+            admin_quota_line = "🎟 Quota: Unlimited ♾️\n"
+        else:
+            used_with_this = info["used"] + info["pending"] + 1
+            admin_quota_line = f"🎟 Quota: {used_with_this}/{info['limit']} (including this request)\n"
+    elif info["quota_exhausted"]:
+        admin_quota_line = f"🎟 Quota: {info['limit']}/{info['limit']} used (Paying Non-VIP ₹{NON_VIP_BATCH_PRICE})\n"
+    else:
+        admin_quota_line = ""
 
     markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("✅ Approve & Send 3 Episodes", callback_data=f"epapp_{user.id}_{b_id}"))
-    markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"eprej_{user.id}_{b_id}"))
+    markup.add(InlineKeyboardButton("✅ Approve & Send 3 Episodes", callback_data=f"epapp_{req_id}"))
+    markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"eprej_{req_id}"))
 
-    bot.send_message(
+bot.send_message(
         ADMIN_ID,
         f"🎬 <b>Episode Batch Payment Verification!</b>\n\n"
         f"👤 User: {esc(user.first_name)} ({esc(uname)})\n"
         f"🆔 User ID: <code>{user.id}</code>\n"
         f"📺 Series: {esc(b_data['series_name'])}\n"
         f"📦 Batch: {esc(b_data['batch_name'])} (3 Episodes)\n"
-        f"🏷 Tier: {esc(tier_label)}\n"
-        f"💰 Price: ₹{price}\n\n"
+        f"🏷 Tier: {esc(info['tier_label'])}\n"
+        f"{admin_quota_line}"
+        f"💰 Price: ₹{info['price']}\n\n"
         f"DM me screenshot check karke Approve ya Reject karo:",
         reply_markup=markup,
         parse_mode="HTML"
@@ -610,10 +841,32 @@ def cb_ep_paid(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith('epapp_') and call.from_user.id == ADMIN_ID)
 def cb_ep_approve(call):
     bot.answer_callback_query(call.id)
-    _, u_id, b_id = call.data.split('_')
-    u_id = int(u_id)
+    parts = call.data.split('_')
+
+    # New format: epapp_<req_id>
+    if len(parts) == 2:
+        req_id = parts[1]
+        req = ep_requests_col.find_one_and_update(
+            {"req_id": req_id, "status": "pending"},
+            {"$set": {"status": "approved", "processed_at": datetime.now().timestamp()}}
+        )
+        if not req:
+            existing = ep_requests_col.find_one({"req_id": req_id})
+            st = existing["status"] if existing else "not found"
+            bot.send_message(ADMIN_ID, f"⚠️ Request already processed ({st}).")
+            return
+        u_id = req["user_id"]
+        b_id = req["batch_id"]
+    else:
+        # Backward compatibility for old pending admin messages: epapp_<u_id>_<b_id>
+        req = None
+        u_id = int(parts[1])
+        b_id = parts[2]
+
     b_data = batches_col.find_one({"batch_id": b_id})
     if not b_data:
+        if req:
+            ep_requests_col.update_one({"req_id": req["req_id"]}, {"$set": {"status": "failed"}})
         bot.send_message(ADMIN_ID, "❌ Batch database me nahi mila (shayad delete ho gaya).")
         return
 
@@ -634,19 +887,41 @@ def cb_ep_approve(call):
             else:
                 bot.send_document(u_id, f['file_id'], caption=cap, protect_content=True)
 
+        # Increment user's discounted batch counter for this active VIP cycle
+        if req and req.get("is_discounted") and req.get("sub_id"):
+            users_col.update_one(
+                {"_id": req["sub_id"], "cycle_id": req.get("cycle_id")},
+                {"$inc": {"discounted_batches_used": 1}}
+            )
+
         bot.edit_message_text(
             f"✅ Approved & sent 3 episodes ({b_data['series_name']} - {b_data['batch_name']}) to user {u_id}.",
             call.message.chat.id,
             call.message.message_id
         )
     except Exception as e:
+        if req:
+            ep_requests_col.update_one({"req_id": req["req_id"]}, {"$set": {"status": "pending"}})
         bot.send_message(ADMIN_ID, f"❌ Error sending episodes: {e}")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('eprej_') and call.from_user.id == ADMIN_ID)
 def cb_ep_reject(call):
     bot.answer_callback_query(call.id)
-    _, u_id, b_id = call.data.split('_')
-    u_id = int(u_id)
+    parts = call.data.split('_')
+
+    if len(parts) == 2:
+        req_id = parts[1]
+        req = ep_requests_col.find_one_and_update(
+            {"req_id": req_id, "status": "pending"},
+            {"$set": {"status": "rejected", "processed_at": datetime.now().timestamp()}}
+        )
+        if not req:
+            bot.send_message(ADMIN_ID, "⚠️ Request already processed.")
+            return
+        u_id = req["user_id"]
+    else:
+        u_id = int(parts[1])
+
     try:
         u_markup = InlineKeyboardMarkup().add(
             InlineKeyboardButton("📸 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")
