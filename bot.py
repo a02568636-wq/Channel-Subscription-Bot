@@ -43,6 +43,14 @@ state_lock = Lock()
 # --- PLAN TIER CONFIG (Single place to edit pricing & limits) ---
 NON_VIP_BATCH_PRICE = 59
 
+# Outside India (USA / BD / PK) Amazon.in Gift Card Plans (Round INR figures)
+# Format: (plan_mins, gift_card_inr, label, is_best_value)
+INTL_VIP_PLANS = [
+    (43200, 100, "30 Days", False),
+    (129600, 250, "90 Days", False),
+    (525600, 500, "365 Days", True),
+]
+
 def get_tier_config(plan_mins):
     m = int(plan_mins or 0)
     if m >= 525600:
@@ -204,6 +212,7 @@ def send_vip_plans(chat_id, ch_id):
             btn_text = f"💳 {label} - ₹{p_price}"
         markup.add(InlineKeyboardButton(btn_text, callback_data=f"select_{ch_id}_{p_time}"))
 
+    markup.add(InlineKeyboardButton("🌍 Outside India (USA / BD / PK)", callback_data=f"intl_menu_{ch_id}"))
     markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes (3-Ep Batch)", callback_data="ep_menu"))
     markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
 
@@ -215,10 +224,50 @@ def send_vip_plans(chat_id, ch_id):
         f"• <b>30 Days VIP</b> — ₹27/batch (Max 8 Batches)\n"
         f"• <b>90 Days VIP</b> — ₹15/batch (Max 15 Batches)\n"
         f"• <b>365 Days VIP</b> — ₹6/batch (Unlimited ♾️)\n\n"
-        f"👇 Select a VIP plan below, or tap <b>Buy Extra Episodes</b>:",
+        f"👇 Select a VIP plan (India UPI) or tap <b>Outside India</b> for Amazon.in Gift Card:",
         reply_markup=markup,
         parse_mode="HTML"
     )
+
+def send_intl_plans(chat_id, ch_id=None, edit_msg_id=None):
+    if ch_id is not None:
+        ch_data = channels_col.find_one({"channel_id": int(ch_id)})
+    else:
+        ch_data = channels_col.find_one({})
+
+    if not ch_data:
+        bot.send_message(chat_id, "❌ Channel not found.")
+        return
+
+    actual_ch_id = ch_data["channel_id"]
+    markup = InlineKeyboardMarkup()
+    for p_mins, gc_inr, label, is_best in INTL_VIP_PLANS:
+        if is_best:
+            btn_text = f"👑 {label} VIP — ₹{gc_inr} Gift Card (Best Value)"
+        else:
+            btn_text = f"🎁 {label} VIP — ₹{gc_inr} Gift Card"
+        markup.add(InlineKeyboardButton(btn_text, callback_data=f"intl_sel_{actual_ch_id}_{p_mins}_{gc_inr}"))
+
+    markup.add(InlineKeyboardButton("🇮🇳 Indian UPI Plans", callback_data=f"vip_menu_{actual_ch_id}"))
+    markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
+
+    text = (
+        f"🌍 <b>Outside India Payment (USA / BD / PK)</b>\n\n"
+        f"UPI only works in India. If you are outside India, you can join <b>{esc(ch_data['name'])}</b> "
+        f"using an <b>Amazon.in (India) E-Gift Card</b>!\n\n"
+        f"🎁 <b>International VIP Plans (Amazon.in INR Gift Card):</b>\n"
+        f"• <b>30 Days VIP</b> — ₹100 Gift Card (Max 8 discounted batches)\n"
+        f"• <b>90 Days VIP</b> — ₹250 Gift Card (Max 15 discounted batches)\n"
+        f"• <b>365 Days VIP</b> — ₹500 Gift Card (Unlimited ♾️ batches)\n\n"
+        f"⚠️ <b>Important:</b> Only <b>Amazon.in (India / INR)</b> Gift Cards work — <i>Amazon.com (USD) cards will NOT work!</i>\n\n"
+        f"🎬 <i>Want Extra 3-Episode Batches from outside India? Tap Contact Admin for Gift Card bundle options.</i>\n\n"
+        f"👇 Select your VIP plan below:"
+    )
+
+    if edit_msg_id:
+        bot.edit_message_text(text, chat_id, edit_msg_id, reply_markup=markup, parse_mode="HTML")
+    else:
+        bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
 
 # --- START & ADMIN COMMANDS ---
 
@@ -253,6 +302,7 @@ def start_handler(message):
         first_ch = channels_col.find_one({})
         if first_ch:
             markup.add(InlineKeyboardButton(f"👑 Join {first_ch['name']}", callback_data=f"vip_menu_{first_ch['channel_id']}"))
+            markup.add(InlineKeyboardButton("🌍 Outside India (USA / BD / PK)", callback_data=f"intl_menu_{first_ch['channel_id']}"))
         markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes (3-Ep Batch)", callback_data="ep_menu"))
         markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
 
@@ -274,6 +324,111 @@ def cb_vip_menu(call):
     bot.answer_callback_query(call.id)
     ch_id = int(call.data.split('_')[2])
     send_vip_plans(call.message.chat.id, ch_id)
+
+# --- INTERNATIONAL (AMAZON.IN GIFT CARD) FLOW ---
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('intl_menu_'))
+def cb_intl_menu(call):
+    bot.answer_callback_query(call.id)
+    ch_id = int(call.data.split('_')[2])
+    send_intl_plans(call.message.chat.id, ch_id)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('intl_sel_'))
+def cb_intl_select(call):
+    bot.answer_callback_query(call.id)
+    _, _, ch_id, mins, gc_inr = call.data.split('_')
+    ch_data = channels_col.find_one({"channel_id": int(ch_id)})
+    if not ch_data:
+        bot.send_message(call.message.chat.id, "❌ Channel not found.")
+        return
+
+    label = format_duration(mins)
+    cfg = get_tier_config(mins)
+    if cfg["limit"] is None:
+        batch_perk = f"₹{cfg['price']}/batch (Unlimited ♾️)"
+    elif cfg["limit"] > 0:
+        batch_perk = f"₹{cfg['price']}/batch (Max {cfg['limit']} Batches)"
+    else:
+        batch_perk = f"₹{NON_VIP_BATCH_PRICE}/batch"
+
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("📩 Send Gift Card Code (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}"))
+    markup.add(InlineKeyboardButton("✅ I Have Sent Gift Card Code", callback_data=f"intl_paid_{ch_id}_{mins}_{gc_inr}"))
+    markup.add(InlineKeyboardButton("⬅️ Back to International Plans", callback_data=f"intl_menu_{ch_id}"))
+
+    bot.send_message(
+        call.message.chat.id,
+        f"🌍 <b>International VIP Payment</b>\n\n"
+        f"📦 <b>Plan:</b> {esc(label)} VIP\n"
+        f"🎁 <b>Gift Card Required:</b> Amazon.in (India) E-Gift Card — <b>₹{esc(gc_inr)} INR</b>\n"
+        f"🎟 <b>Extra Batch Perk:</b> {esc(batch_perk)}\n\n"
+        f"⚠️ <b>IMPORTANT:</b> Buy only <b>Amazon.in (India / INR)</b> E-Gift Card. <i>Amazon.com (USD) cards cannot be redeemed in India!</i>\n\n"
+        f"📌 <b>Payment Steps:</b>\n"
+        f"1️⃣ Buy a <b>₹{esc(gc_inr)} Amazon Pay E-Gift Card (India)</b> from <b>amazon.in</b> (using International Visa/Mastercard) or trusted sites like SEAGM / Coinsbee.\n"
+        f"2️⃣ Send the <b>14-character Claim Code</b> to Admin DM using the button below.\n"
+        f"3️⃣ Tap <b>'✅ I Have Sent Gift Card Code'</b> below for approval.",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('intl_paid_'))
+def cb_intl_paid(call):
+    bot.answer_callback_query(call.id)
+    _, _, ch_id, mins, gc_inr = call.data.split('_')
+    user = call.from_user
+    ch_data = channels_col.find_one({"channel_id": int(ch_id)})
+    if not ch_data:
+        bot.send_message(call.message.chat.id, "❌ Channel not found.")
+        return
+
+    label = format_duration(mins)
+    uname = f"@{user.username}" if user.username else "No Username"
+
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("✅ Approve VIP (After Redeem)", callback_data=f"app_{user.id}_{ch_id}_{mins}"))
+    markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"intl_rej_{user.id}"))
+
+    bot.send_message(
+        ADMIN_ID,
+        f"🌍 <b>International VIP Verification (Amazon.in Gift Card)!</b>\n\n"
+        f"👤 User: {esc(user.first_name)} ({esc(uname)})\n"
+        f"🆔 User ID: <code>{user.id}</code>\n"
+        f"📢 Channel: {esc(ch_data['name'])}\n"
+        f"📦 Plan: {esc(label)} VIP\n"
+        f"🎁 Gift Card Value: <b>₹{esc(gc_inr)} (Amazon.in INR)</b>\n\n"
+        f"⚠️ <b>Note:</b> Pehle apne Amazon app me claim code <b>REDEEM</b> karke ₹{esc(gc_inr)} balance add hone do, uske baad hi Approve dabao:",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+
+    u_markup = InlineKeyboardMarkup().add(
+        InlineKeyboardButton("📩 Send Gift Card Code (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}")
+    )
+    bot.send_message(
+        call.message.chat.id,
+        "✅ <b>Your Gift Card verification request has been sent!</b>\n\n"
+        "📩 Please make sure you have sent your <b>Amazon.in (INR) Gift Card claim code</b> to Admin DM using the button below.\n\n"
+        "⏳ Once redeemed &amp; verified, your VIP channel invite link will be sent right here <b>within 12 hours</b>.",
+        reply_markup=u_markup,
+        parse_mode="HTML"
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('intl_rej_') and call.from_user.id == ADMIN_ID)
+def cb_intl_reject(call):
+    bot.answer_callback_query(call.id)
+    u_id = int(call.data.split('_')[2])
+    try:
+        u_markup = InlineKeyboardMarkup().add(
+            InlineKeyboardButton("📩 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")
+        )
+        bot.send_message(
+            u_id,
+            "❌ Your Amazon.in Gift Card code could not be verified (invalid, already used, or not an Amazon.in INR card). Please contact Admin DM.",
+            reply_markup=u_markup
+        )
+        bot.edit_message_text(f"❌ Rejected International Gift Card payment for user {u_id}.", call.message.chat.id, call.message.message_id)
+    except Exception as e:
+        bot.send_message(ADMIN_ID, f"❌ Error: {e}")
 
 # --- VIP CHANNEL MANAGEMENT ---
 
@@ -362,7 +517,7 @@ def manage_ch(call):
         parse_mode="HTML"
     )
 
-# --- USER: VIP PAYMENT FLOW ---
+# --- USER: VIP PAYMENT FLOW (INDIA UPI) ---
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('select_'))
 def user_pays(call):
@@ -728,7 +883,8 @@ def cb_buy_batch(call):
         f"📌 <b>Payment Steps:</b>\n"
         f"1️⃣ Scan the QR code or pay on the UPI ID above.\n"
         f"2️⃣ Send your payment screenshot to Admin DM using the button below.\n"
-        f"3️⃣ Click <b>'✅ I Have Paid'</b> below for approval."
+        f"3️⃣ Click <b>'✅ I Have Paid'</b> below for approval.\n\n"
+        f"🌍 <i>Outside India? DM Admin to buy batches via Amazon.in Gift Card.</i>"
     )
 
     bot.send_photo(call.message.chat.id, qr_url, caption=caption, reply_markup=markup, parse_mode="HTML")
