@@ -378,6 +378,7 @@ def start_handler(message):
             "<b>Extra &amp; Bonus Episodes:</b>\n"
             "/addep - Upload Episode Batch (1, 3, 3+1 Bonus, etc.)\n"
             "/done - Save Current Episode Batch\n"
+            "/pending - View/Approve Pending Episode Requests\n"
             "/manageep - View/Delete Series &amp; Batches\n"
             "/cancel - Cancel Current Upload\n\n"
             "<b>Telegram Stars Management:</b>\n"
@@ -431,6 +432,48 @@ def terms_handler(message):
         reply_markup=markup,
         parse_mode="HTML"
     )
+
+@bot.message_handler(commands=['pending'], func=lambda m: m.from_user.id == ADMIN_ID)
+def admin_list_pending(message):
+    pending_list = list(ep_requests_col.find({"status": "pending"}).sort("created_at", 1))
+    if not pending_list:
+        bot.send_message(ADMIN_ID, "✅ Abhi koi pending episode payment request nahi hai!")
+        return
+
+    bot.send_message(
+        ADMIN_ID,
+        f"⏳ <b>Total Pending Episode Requests: {len(pending_list)}</b>\n\n"
+        f"Har pending request neeche Approve / Reject buttons ke saath bhej raha hoon:",
+        parse_mode="HTML"
+    )
+
+    for req in pending_list:
+        req_id = req.get("req_id")
+        if not req_id:
+            continue
+        b_data = batches_col.find_one({"batch_id": req.get("batch_id")})
+        ep_label = format_ep_count(len(b_data.get("files", []))) if b_data else "Episodes"
+        dt = datetime.fromtimestamp(req.get("created_at", 0)).strftime("%d-%b %I:%M %p") if req.get("created_at") else "N/A"
+        user_display = req.get("user_name") or "User"
+        uname_str = f" ({req['username']})" if req.get("username") else ""
+
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton(f"✅ Approve & Send {ep_label}", callback_data=f"epapp_{req_id}"))
+        markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"eprej_{req_id}"))
+
+        bot.send_message(
+            ADMIN_ID,
+            f"⏳ <b>Pending Episode Request</b>\n\n"
+            f"👤 User: {esc(user_display)}{esc(uname_str)}\n"
+            f"🆔 User ID: <code>{req.get('user_id')}</code>\n"
+            f"📺 Series: {esc(req.get('series_name'))}\n"
+            f"📦 Batch: {esc(req.get('batch_name'))} ({ep_label})\n"
+            f"🏷 Tier: {esc(req.get('tier_label'))}\n"
+            f"💰 Price: ₹{req.get('price')}\n"
+            f"🕒 Time: {dt}",
+            reply_markup=markup,
+            parse_mode="HTML"
+        )
 
 @bot.message_handler(commands=['starslog'], func=lambda m: m.from_user.id == ADMIN_ID)
 def admin_stars_log(message):
@@ -756,6 +799,8 @@ def handle_successful_payment(message):
             ep_requests_col.insert_one({
                 "req_id": uuid.uuid4().hex[:10],
                 "user_id": u_id,
+                "user_name": user.first_name,
+                "username": uname,
                 "batch_id": b_id,
                 "series_name": b_data['series_name'],
                 "batch_name": b_data['batch_name'],
@@ -1314,10 +1359,13 @@ def cb_ep_paid(call):
 
     ep_count = len(b_data.get("files", []))
     ep_label = format_ep_count(ep_count)
+    uname = f"@{user.username}" if user.username else "No Username"
     req_id = uuid.uuid4().hex[:10]
     ep_requests_col.insert_one({
         "req_id": req_id,
         "user_id": user.id,
+        "user_name": user.first_name,
+        "username": uname,
         "batch_id": b_id,
         "series_name": b_data['series_name'],
         "batch_name": b_data['batch_name'],
@@ -1331,7 +1379,6 @@ def cb_ep_paid(call):
         "created_at": datetime.now().timestamp()
     })
 
-    uname = f"@{user.username}" if user.username else "No Username"
     if info["is_discounted"]:
         if info["limit"] is None:
             admin_quota_line = "🎟 Quota: Unlimited ♾️\n"
