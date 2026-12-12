@@ -77,6 +77,10 @@ def format_duration(mins):
         return f"{m // 60} Hours"
     return f"{m // 1440} Days"
 
+def format_ep_count(count):
+    n = int(count or 0)
+    return f"{n} Episode" if n == 1 else f"{n} Episodes"
+
 def format_quota_line(info):
     if not info["is_vip"]:
         return ""
@@ -238,6 +242,45 @@ def grant_vip_access(u_id, ch_id, mins):
 
     return link.invite_link, label, quota_msg
 
+def save_current_admin_batch(chat_id):
+    with state_lock:
+        state = admin_states.get(ADMIN_ID)
+        if not state or state.get("step") != "upload_videos":
+            bot.send_message(chat_id, "⚠️ Koi active episode upload nahi chal raha (ya batch pehle hi save ho chuka hai).")
+            return False
+
+        files = state.get("files", [])
+        if not files:
+            bot.send_message(chat_id, "❌ Abhi tak koi video upload nahi hua hai. Pehle kam se kam 1 video bhejo.")
+            return False
+
+        files_sorted = sorted(files, key=lambda x: x["msg_id"])
+        clean_files = [{"file_id": f["file_id"], "type": f["type"], "caption": f["caption"]} for f in files_sorted]
+        b_id = uuid.uuid4().hex[:8]
+        batches_col.insert_one({
+            "batch_id": b_id,
+            "series_id": state["series_id"],
+            "series_name": state["series_name"],
+            "batch_name": state["batch_name"],
+            "files": clean_files,
+            "created_at": datetime.now().timestamp()
+        })
+        s_name = state["series_name"]
+        b_name = state["batch_name"]
+        ep_count = len(clean_files)
+        admin_states.pop(ADMIN_ID, None)
+
+    bot.send_message(
+        chat_id,
+        f"🎉 <b>Episode Batch Saved!</b>\n\n"
+        f"📺 Series: {esc(s_name)}\n"
+        f"📦 Batch: {esc(b_name)}\n"
+        f"🎬 Total Videos: <b>{format_ep_count(ep_count)}</b>\n\n"
+        f"Ab audience bot me jakar ise buy kar sakti hai! Baad me hatane ke liye /manageep use karo.",
+        parse_mode="HTML"
+    )
+    return True
+
 def send_vip_plans(chat_id, ch_id):
     ch_data = channels_col.find_one({"channel_id": int(ch_id)})
     if not ch_data:
@@ -255,13 +298,13 @@ def send_vip_plans(chat_id, ch_id):
         markup.add(InlineKeyboardButton(btn_text, callback_data=f"select_{ch_id}_{p_time}"))
 
     markup.add(InlineKeyboardButton("⭐ Outside India (PK / BD / USA — Pay with Stars)", callback_data=f"stars_menu_{ch_id}"))
-    markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes (3-Ep Batch)", callback_data="ep_menu"))
+    markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes", callback_data="ep_menu"))
     markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
 
     bot.send_message(
         chat_id,
         f"👑 <b>Welcome to {esc(ch_data['name'])}!</b>\n\n"
-        f"🎬 <b>VIP Extra 3-Episode Batch Benefits:</b>\n"
+        f"🎬 <b>VIP Extra Episode Batch Benefits:</b>\n"
         f"• <b>7 Days VIP</b> — ₹36/batch (Max 3 Batches)\n"
         f"• <b>30 Days VIP</b> — ₹27/batch or 30 ⭐ (Max 8 Batches)\n"
         f"• <b>90 Days VIP</b> — ₹15/batch or 20 ⭐ (Max 15 Batches)\n"
@@ -332,8 +375,9 @@ def start_handler(message):
             "<b>VIP Channel:</b>\n"
             "/add - Add/Edit Channel &amp; Prices\n"
             "/channels - Manage Existing Channels\n\n"
-            "<b>Extra Episodes (3-Ep Batches):</b>\n"
-            "/addep - Upload New 3-Episode Batch\n"
+            "<b>Extra &amp; Bonus Episodes:</b>\n"
+            "/addep - Upload Episode Batch (1, 3, 3+1 Bonus, etc.)\n"
+            "/done - Save Current Episode Batch\n"
             "/manageep - View/Delete Series &amp; Batches\n"
             "/cancel - Cancel Current Upload\n\n"
             "<b>Telegram Stars Management:</b>\n"
@@ -347,7 +391,7 @@ def start_handler(message):
         if first_ch:
             markup.add(InlineKeyboardButton(f"👑 Join {first_ch['name']} (India UPI)", callback_data=f"vip_menu_{first_ch['channel_id']}"))
             markup.add(InlineKeyboardButton("⭐ Outside India (PK / BD / USA — Stars)", callback_data=f"stars_menu_{first_ch['channel_id']}"))
-        markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes (3-Ep Batch)", callback_data="ep_menu"))
+        markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes", callback_data="ep_menu"))
         markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
 
         bot.send_message(
@@ -381,7 +425,7 @@ def terms_handler(message):
         message.chat.id,
         "📜 <b>Terms of Service</b>\n\n"
         "• VIP subscriptions grant time-limited access to our private Telegram channel.\n"
-        "• Extra 3-Episode Batches are digital content delivered directly inside this bot.\n"
+        "• Extra &amp; Bonus Episode Batches are digital content delivered directly inside this bot.\n"
         "• Telegram Stars payments are delivered automatically right after payment confirmation.\n"
         "• If a technical error prevents delivery, contact Admin via /paysupport for resolution or Stars refund.",
         reply_markup=markup,
@@ -445,6 +489,10 @@ def admin_refund_stars(message):
             bot.send_message(ADMIN_ID, "❌ Refund failed (Telegram returned False).")
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Refund error: {e}")
+
+@bot.message_handler(commands=['done'], func=lambda m: m.from_user.id == ADMIN_ID)
+def done_upload_cmd(message):
+    save_current_admin_batch(ADMIN_ID)
 
 @bot.message_handler(commands=['cancel'], func=lambda m: m.from_user.id == ADMIN_ID)
 def cancel_action(message):
@@ -512,6 +560,8 @@ def cb_stars_ep_invoice(call):
 
     info = get_user_batch_info(call.from_user.id)
     stars_price = int(info["stars_price"])
+    ep_count = len(b_data.get("files", []))
+    ep_label = format_ep_count(ep_count)
     disc_flag = "1" if info["is_discounted"] else "0"
     payload = f"sep|{b_id}|{stars_price}|{disc_flag}"
 
@@ -519,11 +569,11 @@ def cb_stars_ep_invoice(call):
         bot.send_invoice(
             chat_id=call.message.chat.id,
             title=f"{b_data['series_name']} — {b_data['batch_name']}",
-            description=f"Instant delivery of 3 advance episodes ({info['tier_label']}).",
+            description=f"Instant delivery of {ep_label} ({info['tier_label']}).",
             invoice_payload=payload,
             provider_token="",
             currency="XTR",
-            prices=[LabeledPrice(label="3-Episode Batch", amount=stars_price)]
+            prices=[LabeledPrice(label=f"{ep_label} Batch", amount=stars_price)]
         )
     except Exception as e:
         bot.send_message(call.message.chat.id, "❌ Unable to create Stars invoice right now. Please try again or contact Admin.")
@@ -660,7 +710,7 @@ def handle_successful_payment(message):
             )
         return
 
-    # --- DELIVER 3-EPISODE BATCH ---
+    # --- DELIVER EPISODE BATCH (ANY NUMBER OF VIDEOS) ---
     if kind == "sep" and len(parts) == 4:
         b_id = parts[1]
         b_data = batches_col.find_one({"batch_id": b_id})
@@ -676,19 +726,22 @@ def handle_successful_payment(message):
             return
 
         info = get_user_batch_info(u_id)
+        files = b_data.get("files", [])
+        ep_count = len(files)
+        ep_label = format_ep_count(ep_count)
         try:
             bot.send_message(
                 u_id,
                 f"🥳 <b>Telegram Stars Payment Confirmed!</b>\n\n"
                 f"⭐ <b>Paid:</b> {stars_paid} Stars\n"
                 f"📺 <b>Series:</b> {esc(b_data['series_name'])}\n"
-                f"📦 <b>Batch:</b> {esc(b_data['batch_name'])}\n\n"
-                f"🎬 Sending your 3 episodes below...",
+                f"📦 <b>Batch:</b> {esc(b_data['batch_name'])} ({ep_label})\n\n"
+                f"🎬 Sending your {ep_label.lower()} below...",
                 parse_mode="HTML"
             )
 
-            for idx, f in enumerate(b_data['files'], start=1):
-                cap = f.get('caption') or f"{b_data['series_name']} | {b_data['batch_name']} (File {idx}/3)"
+            for idx, f in enumerate(files, start=1):
+                cap = f.get('caption') or f"{b_data['series_name']} | {b_data['batch_name']} (File {idx}/{ep_count})"
                 if f['type'] == 'video':
                     bot.send_video(u_id, f['file_id'], caption=cap, protect_content=True)
                 else:
@@ -723,18 +776,18 @@ def handle_successful_payment(message):
                 {"charge_id": charge_id},
                 {"$set": {
                     "status": "delivered",
-                    "item_label": f"{b_data['series_name']} - {b_data['batch_name']}",
+                    "item_label": f"{b_data['series_name']} - {b_data['batch_name']} ({ep_label})",
                     "delivered_at": datetime.now().timestamp()
                 }}
             )
 
             bot.send_message(
                 ADMIN_ID,
-                f"⭐ <b>Auto 3-Episode Batch Delivered (Stars)!</b>\n\n"
+                f"⭐ <b>Auto Episode Batch Delivered (Stars)!</b>\n\n"
                 f"👤 User: {esc(user.first_name)} ({esc(uname)})\n"
                 f"🆔 User ID: <code>{u_id}</code>\n"
                 f"📺 Series: {esc(b_data['series_name'])}\n"
-                f"📦 Batch: {esc(b_data['batch_name'])}\n"
+                f"📦 Batch: {esc(b_data['batch_name'])} ({ep_label})\n"
                 f"⭐ Received: <b>{stars_paid} Stars</b>\n"
                 f"🧾 Charge ID: <code>{esc(charge_id)}</code>",
                 parse_mode="HTML"
@@ -963,7 +1016,7 @@ def reject_now(call):
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Error: {e}")
 
-# --- ADMIN: EXTRA EPISODES (3-EPISODE BATCH) MANAGEMENT ---
+# --- ADMIN: EXTRA & BONUS EPISODES MANAGEMENT (FLEXIBLE COUNT) ---
 
 @bot.message_handler(commands=['addep'], func=lambda m: m.from_user.id == ADMIN_ID)
 def addep_start(message):
@@ -975,7 +1028,14 @@ def addep_start(message):
         markup.add(InlineKeyboardButton(f"📺 {s['name']}", callback_data=f"addep_s_{s['series_id']}"))
     markup.add(InlineKeyboardButton("➕ Add New Series", callback_data="addep_newseries"))
 
-    bot.send_message(ADMIN_ID, "🎬 <b>Upload 3-Episode Batch</b>\n\nSelect a Series or add a new one:", reply_markup=markup, parse_mode="HTML")
+    bot.send_message(
+        ADMIN_ID,
+        "🎬 <b>Upload Episode / Bonus Batch</b>\n\n"
+        "Isme tum <b>1, 2, 3, ya 3+1 (4)</b> jitne chahe utne videos ek batch me daal sakte ho.\n\n"
+        "Select a Series or add a new one:",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
 
 @bot.callback_query_handler(func=lambda call: call.data == "addep_newseries" and call.from_user.id == ADMIN_ID)
 def cb_addep_newseries(call):
@@ -1001,9 +1061,15 @@ def cb_addep_select_series(call):
         }
     bot.send_message(
         ADMIN_ID,
-        f"📺 Series: <b>{esc(s_data['name'])}</b>\n\n✍️ Ab 3-Episode Batch ka naam likh kar bhejo (Example: <code>Ep 11 - 13</code>):",
+        f"📺 Series: <b>{esc(s_data['name'])}</b>\n\n"
+        f"✍️ Ab Batch ka naam likh kar bhejo (Example: <code>Ep 11 - 13</code>, <code>Ep 11 - 13 + Bonus</code>, ya <code>Bonus Ep 1</code>):",
         parse_mode="HTML"
     )
+
+@bot.callback_query_handler(func=lambda call: call.data == "addep_save" and call.from_user.id == ADMIN_ID)
+def cb_addep_save(call):
+    bot.answer_callback_query(call.id)
+    save_current_admin_batch(call.message.chat.id)
 
 @bot.message_handler(commands=['manageep'], func=lambda m: m.from_user.id == ADMIN_ID)
 def manage_episodes(message):
@@ -1030,7 +1096,8 @@ def cb_manage_series(call):
     batches = list(batches_col.find({"series_id": s_id}))
     markup = InlineKeyboardMarkup()
     for b in batches:
-        markup.add(InlineKeyboardButton(f"🗑 Delete: {b['batch_name']}", callback_data=f"delb_{b['batch_id']}"))
+        ep_count = len(b.get("files", []))
+        markup.add(InlineKeyboardButton(f"🗑 Delete: {b['batch_name']} ({ep_count} Ep)", callback_data=f"delb_{b['batch_id']}"))
     markup.add(InlineKeyboardButton("❌ Delete Entire Series", callback_data=f"dels_{s_id}"))
 
     bot.edit_message_text(
@@ -1095,12 +1162,12 @@ def show_series_menu(chat_id, user_id, edit_msg_id=None):
     if info["quota_exhausted"]:
         tip_line = "\n⚠️ <i>Your discounted batch limit for this plan is used up. Buy at ₹59 / 60 ⭐ or upgrade your VIP plan!</i>"
     elif not info["is_vip"]:
-        tip_line = "\n💡 <i>Tip: Join VIP Membership to get 3-episode batches starting from just ₹6 (10 ⭐)!</i>"
+        tip_line = "\n💡 <i>Tip: Join VIP Membership to get episode batches starting from just ₹6 (10 ⭐)!</i>"
     else:
         tip_line = ""
 
     text = (
-        f"🎬 <b>Buy Extra Episodes (3-Episode Batches)</b>\n\n"
+        f"🎬 <b>Buy Extra &amp; Bonus Episodes</b>\n\n"
         f"🏷 <b>Your Plan:</b> {esc(info['tier_label'])}\n"
         f"{quota_line}"
         f"💰 <b>Your Price:</b> ₹{info['price']} (India UPI) | <b>{info['stars_price']} ⭐</b> (Outside India)"
@@ -1137,7 +1204,11 @@ def cb_select_series(call):
 
     markup = InlineKeyboardMarkup()
     for b in batches:
-        markup.add(InlineKeyboardButton(f"📦 {b['batch_name']} — ₹{info['price']} / {info['stars_price']} ⭐", callback_data=f"epb_{b['batch_id']}"))
+        ep_count = len(b.get("files", []))
+        markup.add(InlineKeyboardButton(
+            f"📦 {b['batch_name']} ({ep_count} Ep) — ₹{info['price']} / {info['stars_price']} ⭐",
+            callback_data=f"epb_{b['batch_id']}"
+        ))
     if info["quota_exhausted"] and info["channel_id"]:
         markup.add(InlineKeyboardButton("⬆️ Upgrade VIP Plan", callback_data=f"vip_menu_{info['channel_id']}"))
     markup.add(InlineKeyboardButton("⬅️ Back to Series", callback_data="ep_menu_back"))
@@ -1147,7 +1218,7 @@ def cb_select_series(call):
         f"📺 <b>Series:</b> {esc(s_data['name'])}\n"
         f"🏷 <b>Your Tier:</b> {esc(info['tier_label'])}\n"
         f"{quota_line}\n"
-        f"👇 Select a 3-Episode Batch to buy:",
+        f"👇 Select a Batch to buy:",
         call.message.chat.id,
         call.message.message_id,
         reply_markup=markup,
@@ -1166,6 +1237,8 @@ def cb_buy_batch(call):
     info = get_user_batch_info(call.from_user.id)
     price = info["price"]
     stars_price = info["stars_price"]
+    ep_count = len(b_data.get("files", []))
+    ep_label = format_ep_count(ep_count)
     qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=upi://pay?pa={UPI_ID}%26am={price}%26cu=INR"
 
     markup = InlineKeyboardMarkup()
@@ -1178,7 +1251,7 @@ def cb_buy_batch(call):
     quota_line = format_quota_line(info)
     caption = (
         f"📺 <b>Series:</b> {esc(b_data['series_name'])}\n"
-        f"📦 <b>Batch:</b> {esc(b_data['batch_name'])} (3 Episodes)\n"
+        f"📦 <b>Batch:</b> {esc(b_data['batch_name'])} ({ep_label})\n"
         f"🏷 <b>Your Plan:</b> {esc(info['tier_label'])}\n"
         f"{quota_line}"
         f"💰 <b>India UPI Price:</b> ₹{price}\n"
@@ -1239,6 +1312,8 @@ def cb_ep_paid(call):
         )
         return
 
+    ep_count = len(b_data.get("files", []))
+    ep_label = format_ep_count(ep_count)
     req_id = uuid.uuid4().hex[:10]
     ep_requests_col.insert_one({
         "req_id": req_id,
@@ -1269,7 +1344,7 @@ def cb_ep_paid(call):
         admin_quota_line = ""
 
     markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("✅ Approve & Send 3 Episodes", callback_data=f"epapp_{req_id}"))
+    markup.add(InlineKeyboardButton(f"✅ Approve & Send {ep_label}", callback_data=f"epapp_{req_id}"))
     markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"eprej_{req_id}"))
 
     bot.send_message(
@@ -1278,7 +1353,7 @@ def cb_ep_paid(call):
         f"👤 User: {esc(user.first_name)} ({esc(uname)})\n"
         f"🆔 User ID: <code>{user.id}</code>\n"
         f"📺 Series: {esc(b_data['series_name'])}\n"
-        f"📦 Batch: {esc(b_data['batch_name'])} (3 Episodes)\n"
+        f"📦 Batch: {esc(b_data['batch_name'])} ({ep_label})\n"
         f"🏷 Tier: {esc(info['tier_label'])}\n"
         f"{admin_quota_line}"
         f"💰 Price: ₹{info['price']}\n\n"
@@ -1292,9 +1367,9 @@ def cb_ep_paid(call):
     )
     bot.send_message(
         call.message.chat.id,
-        "✅ <b>Your payment request has been sent!</b>\n\n"
-        "📸 Please make sure you have sent your payment screenshot to Admin DM using the button below.\n\n"
-        "⏳ Once verified, your 3 episodes will be delivered right here <b>within 12 hours</b>.",
+        f"✅ <b>Your payment request has been sent!</b>\n\n"
+        f"📸 Please make sure you have sent your payment screenshot to Admin DM using the button below.\n\n"
+        f"⏳ Once verified, your {ep_label.lower()} will be delivered right here <b>within 12 hours</b>.",
         reply_markup=u_markup,
         parse_mode="HTML"
     )
@@ -1329,18 +1404,21 @@ def cb_ep_approve(call):
         bot.send_message(ADMIN_ID, "❌ Batch database me nahi mila (shayad delete ho gaya).")
         return
 
+    files = b_data.get("files", [])
+    ep_count = len(files)
+    ep_label = format_ep_count(ep_count)
     try:
         bot.send_message(
             u_id,
             f"🥳 <b>Payment Approved!</b>\n\n"
             f"📺 <b>Series:</b> {esc(b_data['series_name'])}\n"
-            f"📦 <b>Batch:</b> {esc(b_data['batch_name'])}\n\n"
-            f"🎬 Sending your 3 episodes below...",
+            f"📦 <b>Batch:</b> {esc(b_data['batch_name'])} ({ep_label})\n\n"
+            f"🎬 Sending your {ep_label.lower()} below...",
             parse_mode="HTML"
         )
 
-        for idx, f in enumerate(b_data['files'], start=1):
-            cap = f.get('caption') or f"{b_data['series_name']} | {b_data['batch_name']} (File {idx}/3)"
+        for idx, f in enumerate(files, start=1):
+            cap = f.get('caption') or f"{b_data['series_name']} | {b_data['batch_name']} (File {idx}/{ep_count})"
             if f['type'] == 'video':
                 bot.send_video(u_id, f['file_id'], caption=cap, protect_content=True)
             else:
@@ -1353,7 +1431,7 @@ def cb_ep_approve(call):
             )
 
         bot.edit_message_text(
-            f"✅ Approved & sent 3 episodes ({b_data['series_name']} - {b_data['batch_name']}) to user {u_id}.",
+            f"✅ Approved & sent {ep_label} ({b_data['series_name']} - {b_data['batch_name']}) to user {u_id}.",
             call.message.chat.id,
             call.message.message_id
         )
@@ -1417,7 +1495,8 @@ def handle_admin_text_state(message):
             }
             bot.send_message(
                 ADMIN_ID,
-                f"✅ Series <b>{esc(s_name)}</b> created!\n\n✍️ Ab 3-Episode Batch ka naam likh kar bhejo (Example: <code>Ep 11 - 13</code>):",
+                f"✅ Series <b>{esc(s_name)}</b> created!\n\n"
+                f"✍️ Ab Batch ka naam likh kar bhejo (Example: <code>Ep 11 - 13</code>, <code>Ep 11 - 13 + Bonus</code>, ya <code>Bonus Ep 1</code>):",
                 parse_mode="HTML"
             )
 
@@ -1433,7 +1512,8 @@ def handle_admin_text_state(message):
             bot.send_message(
                 ADMIN_ID,
                 f"📦 Batch: <b>{esc(state['series_name'])} — {esc(b_name)}</b>\n\n"
-                f"📤 Ab is batch ke <b>3 episode videos</b> yahan bhejo ya forward karo (1, 2, 3 order me).\n\n"
+                f"📤 Ab is batch ke <b>videos</b> yahan bhejo ya forward karo (1, 2, 3, ya 4+ jitne chahiye, order me).\n\n"
+                f"Jab saare videos bhej do, tab neeche aane wala <b>'✅ Save Batch'</b> button dabao (ya /done bhejo).\n"
                 f"Cancel karne ke liye /cancel bhejo.",
                 parse_mode="HTML"
             )
@@ -1468,33 +1548,14 @@ def handle_admin_video_upload(message):
         state["files"].append(file_info)
         count = len(state["files"])
 
-        if count < 3:
-            bot.send_message(ADMIN_ID, f"✅ Episode {count}/3 saved! Ab next episode bhejo.")
-        else:
-            files_sorted = sorted(state["files"][:3], key=lambda x: x["msg_id"])
-            clean_files = [{"file_id": f["file_id"], "type": f["type"], "caption": f["caption"]} for f in files_sorted]
-            b_id = uuid.uuid4().hex[:8]
-            batches_col.insert_one({
-                "batch_id": b_id,
-                "series_id": state["series_id"],
-                "series_name": state["series_name"],
-                "batch_name": state["batch_name"],
-                "files": clean_files,
-                "created_at": datetime.now().timestamp()
-            })
-            s_name = state["series_name"]
-            b_name = state["batch_name"]
-            admin_states.pop(ADMIN_ID, None)
-
-            bot.send_message(
-                ADMIN_ID,
-                f"🎉 <b>3-Episode Batch Saved!</b>\n\n"
-                f"📺 Series: {esc(s_name)}\n"
-                f"📦 Batch: {esc(b_name)}\n"
-                f"🎬 Episodes: 3/3\n\n"
-                f"Ab audience bot me jakar ise buy kar sakti hai!",
-                parse_mode="HTML"
-            )
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton(f"✅ Save Batch ({format_ep_count(count)})", callback_data="addep_save"))
+    bot.send_message(
+        ADMIN_ID,
+        f"✅ Video {count} added! Aur episode/bonus video bhejo, ya complete ho gaya ho toh <b>Save Batch</b> dabao (ya /done bhejo).",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
 
 # --- AUTOMATE KICKING EXPIRED VIP USERS ---
 
