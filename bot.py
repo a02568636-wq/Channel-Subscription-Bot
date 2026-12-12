@@ -2,8 +2,8 @@ import os
 import uuid
 import html
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
-from pymongo import MongoClient, ReturnDocument
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, LabeledPrice
+from pymongo import MongoClient
 from datetime import datetime, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask
@@ -36,38 +36,35 @@ users_col = db['users']
 series_col = db['series']
 batches_col = db['batches']
 ep_requests_col = db['ep_requests']
-wallets_col = db['wallets']
-wallet_requests_col = db['wallet_requests']
+stars_payments_col = db['stars_payments']
 
 admin_states = {}
 state_lock = Lock()
-wallet_lock = Lock()
+stars_lock = Lock()
 
-# --- PLAN TIER CONFIG (Single place to edit pricing & limits) ---
+# --- PLAN TIER CONFIG (Single place to edit UPI + Telegram Stars pricing & limits) ---
 NON_VIP_BATCH_PRICE = 59
+NON_VIP_BATCH_STARS = 60
 
-# Outside India (USA / BD / PK) Amazon.in Gift Card VIP Plans (Round INR figures)
-# Format: (plan_mins, gift_card_inr, label, is_best_value)
-INTL_VIP_PLANS = [
+# Outside India (PK / BD / USA) Telegram Stars VIP Plans
+# Format: (plan_mins, stars_amount, label, is_best_value)
+STARS_VIP_PLANS = [
     (43200, 100, "30 Days", False),
     (129600, 250, "90 Days", False),
     (525600, 500, "365 Days", True),
 ]
 
-# Amazon.in Gift Card Wallet Top-Up Packs (INR)
-WALLET_TOPUP_AMOUNTS = [100, 250, 500]
-
 def get_tier_config(plan_mins):
     m = int(plan_mins or 0)
     if m >= 525600:
-        return {"plan_name": "365 Days VIP", "price": 6, "per_ep": 2, "limit": None}   # Unlimited
+        return {"plan_name": "365 Days VIP", "price": 6, "stars": 10, "per_ep": 2, "limit": None}   # Unlimited
     elif m >= 129600:
-        return {"plan_name": "90 Days VIP", "price": 15, "per_ep": 5, "limit": 15}
+        return {"plan_name": "90 Days VIP", "price": 15, "stars": 20, "per_ep": 5, "limit": 15}
     elif m >= 43200:
-        return {"plan_name": "30 Days VIP", "price": 27, "per_ep": 9, "limit": 8}
+        return {"plan_name": "30 Days VIP", "price": 27, "stars": 30, "per_ep": 9, "limit": 8}
     elif m >= 10080:
-        return {"plan_name": "7 Days VIP", "price": 36, "per_ep": 12, "limit": 3}
-    return {"plan_name": "Non-VIP", "price": NON_VIP_BATCH_PRICE, "per_ep": None, "limit": 0}
+        return {"plan_name": "7 Days VIP", "price": 36, "stars": 40, "per_ep": 12, "limit": 3}
+    return {"plan_name": "Non-VIP", "price": NON_VIP_BATCH_PRICE, "stars": NON_VIP_BATCH_STARS, "per_ep": None, "limit": 0}
 
 def esc(text):
     return html.escape(str(text or ""))
@@ -79,10 +76,6 @@ def format_duration(mins):
     elif m < 1440:
         return f"{m // 60} Hours"
     return f"{m // 1440} Days"
-
-def get_wallet_balance(user_id):
-    doc = wallets_col.find_one({"user_id": int(user_id)})
-    return int(doc.get("balance", 0)) if doc else 0
 
 def format_quota_line(info):
     if not info["is_vip"]:
@@ -120,6 +113,7 @@ def get_user_batch_info(user_id):
             "is_discounted": False,
             "quota_exhausted": False,
             "price": NON_VIP_BATCH_PRICE,
+            "stars_price": NON_VIP_BATCH_STARS,
             "tier_label": "Non-VIP",
             "plan_name": "Non-VIP",
             "limit": 0,
@@ -160,6 +154,7 @@ def get_user_batch_info(user_id):
             "is_discounted": True,
             "quota_exhausted": False,
             "price": cfg["price"],
+            "stars_price": cfg["stars"],
             "tier_label": f"{cfg['plan_name']} (₹{cfg['per_ep']}/ep)",
             "plan_name": cfg["plan_name"],
             "limit": None,
@@ -178,6 +173,7 @@ def get_user_batch_info(user_id):
             "is_discounted": True,
             "quota_exhausted": False,
             "price": cfg["price"],
+            "stars_price": cfg["stars"],
             "tier_label": f"{cfg['plan_name']} (₹{cfg['per_ep']}/ep)",
             "plan_name": cfg["plan_name"],
             "limit": limit,
@@ -195,6 +191,7 @@ def get_user_batch_info(user_id):
         "is_discounted": False,
         "quota_exhausted": True,
         "price": NON_VIP_BATCH_PRICE,
+        "stars_price": NON_VIP_BATCH_STARS,
         "tier_label": f"{cfg['plan_name']} (Discount Limit Reached)",
         "plan_name": cfg["plan_name"],
         "limit": limit,
@@ -205,6 +202,41 @@ def get_user_batch_info(user_id):
         "cycle_id": cycle_id,
         "channel_id": best_sub["channel_id"]
     }
+
+def grant_vip_access(u_id, ch_id, mins):
+    u_id, ch_id, mins = int(u_id), int(ch_id), int(mins)
+    label = format_duration(mins)
+    cfg = get_tier_config(mins)
+
+    try:
+        bot.unban_chat_member(ch_id, u_id, only_if_banned=True)
+    except:
+        pass
+
+    expiry_datetime = datetime.now() + timedelta(minutes=mins)
+    expiry_ts = int(expiry_datetime.timestamp())
+    new_cycle_id = uuid.uuid4().hex[:8]
+
+    link = bot.create_chat_invite_link(ch_id, member_limit=1, expire_date=expiry_ts)
+    users_col.update_one(
+        {"user_id": u_id, "channel_id": ch_id},
+        {"$set": {
+            "expiry": expiry_datetime.timestamp(),
+            "plan_mins": mins,
+            "discounted_batches_used": 0,
+            "cycle_id": new_cycle_id
+        }},
+        upsert=True
+    )
+
+    if cfg["limit"] is None:
+        quota_msg = f"🎟 <b>Extra Batch Benefit:</b> ₹{cfg['price']} / {cfg['stars']} ⭐ per batch (Unlimited ♾️)\n\n"
+    elif cfg["limit"] > 0:
+        quota_msg = f"🎟 <b>Extra Batch Benefit:</b> ₹{cfg['price']} / {cfg['stars']} ⭐ per batch (Max {cfg['limit']} Batches)\n\n"
+    else:
+        quota_msg = ""
+
+    return link.invite_link, label, quota_msg
 
 def send_vip_plans(chat_id, ch_id):
     ch_data = channels_col.find_one({"channel_id": int(ch_id)})
@@ -222,7 +254,7 @@ def send_vip_plans(chat_id, ch_id):
             btn_text = f"💳 {label} - ₹{p_price}"
         markup.add(InlineKeyboardButton(btn_text, callback_data=f"select_{ch_id}_{p_time}"))
 
-    markup.add(InlineKeyboardButton("🌍 Outside India (USA / BD / PK)", callback_data=f"intl_menu_{ch_id}"))
+    markup.add(InlineKeyboardButton("⭐ Outside India (PK / BD / USA — Pay with Stars)", callback_data=f"stars_menu_{ch_id}"))
     markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes (3-Ep Batch)", callback_data="ep_menu"))
     markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
 
@@ -231,15 +263,15 @@ def send_vip_plans(chat_id, ch_id):
         f"👑 <b>Welcome to {esc(ch_data['name'])}!</b>\n\n"
         f"🎬 <b>VIP Extra 3-Episode Batch Benefits:</b>\n"
         f"• <b>7 Days VIP</b> — ₹36/batch (Max 3 Batches)\n"
-        f"• <b>30 Days VIP</b> — ₹27/batch (Max 8 Batches)\n"
-        f"• <b>90 Days VIP</b> — ₹15/batch (Max 15 Batches)\n"
-        f"• <b>365 Days VIP</b> — ₹6/batch (Unlimited ♾️)\n\n"
-        f"👇 Select a VIP plan (India UPI) or tap <b>Outside India</b> for Amazon.in Gift Card:",
+        f"• <b>30 Days VIP</b> — ₹27/batch or 30 ⭐ (Max 8 Batches)\n"
+        f"• <b>90 Days VIP</b> — ₹15/batch or 20 ⭐ (Max 15 Batches)\n"
+        f"• <b>365 Days VIP</b> — ₹6/batch or 10 ⭐ (Unlimited ♾️)\n\n"
+        f"👇 Select an <b>India UPI</b> plan below, or tap <b>Outside India (Stars)</b> for instant international payment:",
         reply_markup=markup,
         parse_mode="HTML"
     )
 
-def send_intl_plans(chat_id, ch_id=None, edit_msg_id=None):
+def send_stars_plans(chat_id, ch_id=None, edit_msg_id=None):
     if ch_id is not None:
         ch_data = channels_col.find_one({"channel_id": int(ch_id)})
     else:
@@ -251,30 +283,26 @@ def send_intl_plans(chat_id, ch_id=None, edit_msg_id=None):
 
     actual_ch_id = ch_data["channel_id"]
     markup = InlineKeyboardMarkup()
-    for p_mins, gc_inr, label, is_best in INTL_VIP_PLANS:
+    for p_mins, stars_amt, label, is_best in STARS_VIP_PLANS:
         if is_best:
-            btn_text = f"👑 {label} VIP — ₹{gc_inr} Gift Card (Best Value)"
+            btn_text = f"👑 {label} VIP — {stars_amt} ⭐ (Best Value)"
         else:
-            btn_text = f"🎁 {label} VIP — ₹{gc_inr} Gift Card"
-        markup.add(InlineKeyboardButton(btn_text, callback_data=f"intl_sel_{actual_ch_id}_{p_mins}_{gc_inr}"))
+            btn_text = f"⭐ {label} VIP — {stars_amt} Stars"
+        markup.add(InlineKeyboardButton(btn_text, callback_data=f"stars_vip_{actual_ch_id}_{p_mins}_{stars_amt}"))
 
-    markup.add(InlineKeyboardButton("💰 Add Wallet Balance (For Extra Episodes)", callback_data="wallet_menu"))
+    markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes with ⭐ Stars", callback_data="ep_menu"))
     markup.add(InlineKeyboardButton("🇮🇳 Indian UPI Plans", callback_data=f"vip_menu_{actual_ch_id}"))
     markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
 
     text = (
-        f"🌍 <b>Outside India Payment (USA / BD / PK)</b>\n\n"
-        f"UPI only works in India. If you are outside India, you can join <b>{esc(ch_data['name'])}</b> "
-        f"using an <b>Amazon.in (India) E-Gift Card</b>!\n\n"
-        f"🎁 <b>International VIP Plans (Amazon.in INR Gift Card):</b>\n"
-        f"• <b>30 Days VIP</b> — ₹100 Gift Card (Max 8 discounted batches)\n"
-        f"• <b>90 Days VIP</b> — ₹250 Gift Card (Max 15 discounted batches)\n"
-        f"• <b>365 Days VIP</b> — ₹500 Gift Card (Unlimited ♾️ batches)\n\n"
-        f"💰 <b>Buying Extra 3-Episode Batches?</b>\n"
-        f"Tap <b>Add Wallet Balance</b> below to top up ₹100 / ₹250 / ₹500 via Amazon.in Gift Card — "
-        f"then unlock any 3-episode batch <b>instantly</b> from your Wallet!\n\n"
-        f"⚠️ <b>Important:</b> Only <b>Amazon.in (India / INR)</b> Gift Cards work — <i>Amazon.com (USD) cards will NOT work!</i>\n\n"
-        f"👇 Select an option below:"
+        f"🌍 <b>Outside India Payment — Telegram Stars ⭐</b>\n\n"
+        f"Works directly inside Telegram in <b>Pakistan, Bangladesh, USA &amp; Worldwide</b> (no UPI or external site needed)!\n\n"
+        f"⚡ <b>Instant Auto-Delivery:</b> Pay with Telegram Stars and receive your <b>{esc(ch_data['name'])}</b> invite link immediately!\n\n"
+        f"⭐ <b>VIP Plans (Telegram Stars):</b>\n"
+        f"• <b>30 Days VIP</b> — 100 ⭐ (Extra batches: 30 ⭐, Max 8)\n"
+        f"• <b>90 Days VIP</b> — 250 ⭐ (Extra batches: 20 ⭐, Max 15)\n"
+        f"• <b>365 Days VIP</b> — 500 ⭐ (Extra batches: 10 ⭐, Unlimited ♾️)\n\n"
+        f"👇 Tap a plan below to pay instantly with Stars:"
     )
 
     if edit_msg_id:
@@ -282,41 +310,7 @@ def send_intl_plans(chat_id, ch_id=None, edit_msg_id=None):
     else:
         bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
 
-def show_wallet_menu(chat_id, user_id, edit_msg_id=None):
-    bal = get_wallet_balance(user_id)
-    info = get_user_batch_info(user_id)
-    first_ch = channels_col.find_one({})
-
-    markup = InlineKeyboardMarkup()
-    for amt in WALLET_TOPUP_AMOUNTS:
-        markup.add(InlineKeyboardButton(f"🎁 Add ₹{amt} Balance (₹{amt} Gift Card)", callback_data=f"wtop_sel_{amt}"))
-
-    markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes (Use Wallet)", callback_data="ep_menu"))
-    if first_ch:
-        markup.add(InlineKeyboardButton("🌍 International VIP Plans", callback_data=f"intl_menu_{first_ch['channel_id']}"))
-    markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
-
-    quota_line = format_quota_line(info)
-    text = (
-        f"💰 <b>Bot Wallet (For Extra 3-Episode Batches)</b>\n\n"
-        f"💵 <b>Your Wallet Balance:</b> ₹{bal}\n"
-        f"🏷 <b>Your Plan:</b> {esc(info['tier_label'])}\n"
-        f"{quota_line}"
-        f"🎬 <b>Batch Price for You:</b> ₹{info['price']} per 3-Episode Batch\n\n"
-        f"✨ <b>How Wallet Works (Outside India):</b>\n"
-        f"1️⃣ Top up your Wallet once using an <b>Amazon.in (India / INR) E-Gift Card</b> (₹100 / ₹250 / ₹500).\n"
-        f"2️⃣ Once Admin redeems &amp; approves, balance is added to your Wallet.\n"
-        f"3️⃣ Buy any 3-Episode Batch anytime with <b>1 tap &amp; instant auto-delivery</b>!\n\n"
-        f"⚠️ <i>Only Amazon.in (India / INR) E-Gift Cards work — Amazon.com (USD) cards will NOT work!</i>\n\n"
-        f"👇 Choose a Wallet top-up pack below:"
-    )
-
-    if edit_msg_id:
-        bot.edit_message_text(text, chat_id, edit_msg_id, reply_markup=markup, parse_mode="HTML")
-    else:
-        bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
-
-# --- START & ADMIN COMMANDS ---
+# --- START, COMPLIANCE & ADMIN COMMANDS ---
 
 @bot.message_handler(commands=['start'])
 def start_handler(message):
@@ -342,17 +336,17 @@ def start_handler(message):
             "/addep - Upload New 3-Episode Batch\n"
             "/manageep - View/Delete Series &amp; Batches\n"
             "/cancel - Cancel Current Upload\n\n"
-            "<b>Wallet Management:</b>\n"
-            "/addbal &lt;user_id&gt; &lt;amount&gt; - Add/Adjust Wallet Balance\n"
-            "/checkbal &lt;user_id&gt; - Check User Wallet Balance",
+            "<b>Telegram Stars Management:</b>\n"
+            "/starslog - View Stars Earnings &amp; Recent Payments\n"
+            "/refund &lt;user_id&gt; &lt;charge_id&gt; - Refund a Stars Payment",
             parse_mode="HTML"
         )
     else:
         markup = InlineKeyboardMarkup()
         first_ch = channels_col.find_one({})
         if first_ch:
-            markup.add(InlineKeyboardButton(f"👑 Join {first_ch['name']}", callback_data=f"vip_menu_{first_ch['channel_id']}"))
-            markup.add(InlineKeyboardButton("🌍 Outside India (USA / BD / PK)", callback_data=f"intl_menu_{first_ch['channel_id']}"))
+            markup.add(InlineKeyboardButton(f"👑 Join {first_ch['name']} (India UPI)", callback_data=f"vip_menu_{first_ch['channel_id']}"))
+            markup.add(InlineKeyboardButton("⭐ Outside India (PK / BD / USA — Stars)", callback_data=f"stars_menu_{first_ch['channel_id']}"))
         markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes (3-Ep Batch)", callback_data="ep_menu"))
         markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
 
@@ -363,72 +357,94 @@ def start_handler(message):
             parse_mode="HTML"
         )
 
-@bot.message_handler(commands=['wallet'])
-def wallet_cmd(message):
-    show_wallet_menu(message.chat.id, message.from_user.id)
+@bot.message_handler(commands=['paysupport', 'support'])
+def paysupport_handler(message):
+    markup = InlineKeyboardMarkup().add(
+        InlineKeyboardButton("📞 Contact Admin Support", url=f"https://t.me/{CONTACT_USERNAME}")
+    )
+    bot.send_message(
+        message.chat.id,
+        "🛟 <b>Payment Support</b>\n\n"
+        "If you faced any issue with a <b>Telegram Stars</b> or <b>UPI</b> payment (such as missing link or episodes), "
+        "please tap the button below and share your <b>User ID</b> (<code>" + str(message.from_user.id) + "</code>) with Admin.\n\n"
+        "⏳ Support replies within 12 hours.",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
 
-@bot.message_handler(commands=['addbal'], func=lambda m: m.from_user.id == ADMIN_ID)
-def admin_add_balance(message):
+@bot.message_handler(commands=['terms'])
+def terms_handler(message):
+    markup = InlineKeyboardMarkup().add(
+        InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")
+    )
+    bot.send_message(
+        message.chat.id,
+        "📜 <b>Terms of Service</b>\n\n"
+        "• VIP subscriptions grant time-limited access to our private Telegram channel.\n"
+        "• Extra 3-Episode Batches are digital content delivered directly inside this bot.\n"
+        "• Telegram Stars payments are delivered automatically right after payment confirmation.\n"
+        "• If a technical error prevents delivery, contact Admin via /paysupport for resolution or Stars refund.",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+
+@bot.message_handler(commands=['starslog'], func=lambda m: m.from_user.id == ADMIN_ID)
+def admin_stars_log(message):
+    all_paid = list(stars_payments_col.find({"status": "delivered"}).sort("created_at", -1))
+    total_stars = sum(int(p.get("stars", 0)) for p in all_paid)
+    recent = all_paid[:10]
+
+    if not recent:
+        bot.send_message(ADMIN_ID, "⭐ Abhi tak koi Telegram Stars payment receive nahi hui hai.")
+        return
+
+    lines = [
+        f"⭐ <b>Telegram Stars Earnings Summary</b>\n",
+        f"Total Delivered Orders: <b>{len(all_paid)}</b>",
+        f"Total Stars Earned: <b>{total_stars} ⭐</b> (~₹{int(total_stars * 1.1)})\n",
+        f"<b>Last {len(recent)} Payments:</b>"
+    ]
+    for p in recent:
+        dt = datetime.fromtimestamp(p.get("created_at", 0)).strftime("%d-%b %I:%M %p")
+        lines.append(
+            f"• {dt} | User <code>{p['user_id']}</code> | <b>{p['stars']} ⭐</b> | {esc(p.get('item_label', p.get('kind', '')))} | ID: <code>{esc(p['charge_id'])}</code>"
+        )
+
+    bot.send_message(ADMIN_ID, "\n".join(lines), parse_mode="HTML")
+
+@bot.message_handler(commands=['refund'], func=lambda m: m.from_user.id == ADMIN_ID)
+def admin_refund_stars(message):
     parts = message.text.split()
     if len(parts) != 3:
         bot.send_message(
             ADMIN_ID,
-            "Usage: <code>/addbal USER_ID AMOUNT</code>\nExample: <code>/addbal 123456789 100</code> (deduct karne ke liye negative amount daalo, jaise <code>-50</code>)",
+            "Usage: <code>/refund USER_ID CHARGE_ID</code>\n(Charge ID tumhe payment alert ya /starslog me mil jayega)",
             parse_mode="HTML"
         )
         return
     try:
         u_id = int(parts[1])
-        amt = int(parts[2])
-    except ValueError:
-        bot.send_message(ADMIN_ID, "❌ User ID aur Amount numbers hone chahiye.")
-        return
-
-    with wallet_lock:
-        current = get_wallet_balance(u_id)
-        new_bal = max(0, current + amt)
-        wallets_col.update_one(
-            {"user_id": u_id},
-            {"$set": {"balance": new_bal, "updated_at": datetime.now().timestamp()}},
-            upsert=True
-        )
-
-    bot.send_message(
-        ADMIN_ID,
-        f"✅ Wallet updated for user <code>{u_id}</code>\n"
-        f"Change: {'+' if amt >= 0 else ''}{amt}\n"
-        f"New Balance: <b>₹{new_bal}</b>",
-        parse_mode="HTML"
-    )
-    if amt > 0:
-        try:
-            u_markup = InlineKeyboardMarkup().add(
-                InlineKeyboardButton("🎬 Buy Extra Episodes Now", callback_data="ep_menu")
-            )
-            bot.send_message(
-                u_id,
-                f"💰 <b>₹{amt} Added to Your Bot Wallet!</b>\n\n"
-                f"💵 <b>New Wallet Balance:</b> ₹{new_bal}\n\n"
-                f"Tap below to unlock 3-Episode Batches instantly:",
-                reply_markup=u_markup,
-                parse_mode="HTML"
-            )
-        except:
-            pass
-
-@bot.message_handler(commands=['checkbal'], func=lambda m: m.from_user.id == ADMIN_ID)
-def admin_check_balance(message):
-    parts = message.text.split()
-    if len(parts) != 2:
-        bot.send_message(ADMIN_ID, "Usage: <code>/checkbal USER_ID</code>", parse_mode="HTML")
-        return
-    try:
-        u_id = int(parts[1])
+        charge_id = parts[2].strip()
     except ValueError:
         bot.send_message(ADMIN_ID, "❌ Invalid User ID.")
         return
-    bal = get_wallet_balance(u_id)
-    bot.send_message(ADMIN_ID, f"💰 User <code>{u_id}</code> Wallet Balance: <b>₹{bal}</b>", parse_mode="HTML")
+
+    try:
+        ok = bot.refund_star_payment(u_id, charge_id)
+        if ok:
+            stars_payments_col.update_one(
+                {"charge_id": charge_id},
+                {"$set": {"status": "refunded", "refunded_at": datetime.now().timestamp()}}
+            )
+            bot.send_message(ADMIN_ID, f"✅ Refunded Telegram Stars payment <code>{esc(charge_id)}</code> to user <code>{u_id}</code>.", parse_mode="HTML")
+            try:
+                bot.send_message(u_id, "⭐ Your Telegram Stars payment has been refunded by Admin.")
+            except:
+                pass
+        else:
+            bot.send_message(ADMIN_ID, "❌ Refund failed (Telegram returned False).")
+    except Exception as e:
+        bot.send_message(ADMIN_ID, f"❌ Refund error: {e}")
 
 @bot.message_handler(commands=['cancel'], func=lambda m: m.from_user.id == ADMIN_ID)
 def cancel_action(message):
@@ -442,278 +458,306 @@ def cb_vip_menu(call):
     ch_id = int(call.data.split('_')[2])
     send_vip_plans(call.message.chat.id, ch_id)
 
-# --- INTERNATIONAL (AMAZON.IN GIFT CARD) VIP FLOW ---
+# --- TELEGRAM STARS (XTR) INVOICE & AUTO-DELIVERY FLOW ---
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('intl_menu_'))
-def cb_intl_menu(call):
+@bot.callback_query_handler(func=lambda call: call.data.startswith('stars_menu_'))
+def cb_stars_menu(call):
     bot.answer_callback_query(call.id)
     ch_id = int(call.data.split('_')[2])
-    send_intl_plans(call.message.chat.id, ch_id)
+    send_stars_plans(call.message.chat.id, ch_id)
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('intl_sel_'))
-def cb_intl_select(call):
+@bot.callback_query_handler(func=lambda call: call.data.startswith('stars_vip_'))
+def cb_stars_vip_invoice(call):
     bot.answer_callback_query(call.id)
-    _, _, ch_id, mins, gc_inr = call.data.split('_')
-    ch_data = channels_col.find_one({"channel_id": int(ch_id)})
-    if not ch_data:
-        bot.send_message(call.message.chat.id, "❌ Channel not found.")
+    _, _, ch_id, mins, stars_amt = call.data.split('_')
+    ch_id, mins, stars_amt = int(ch_id), int(mins), int(stars_amt)
+
+    # Validate plan against configured STARS_VIP_PLANS
+    valid = any(p[0] == mins and p[1] == stars_amt for p in STARS_VIP_PLANS)
+    ch_data = channels_col.find_one({"channel_id": ch_id})
+    if not valid or not ch_data:
+        bot.send_message(call.message.chat.id, "❌ Plan not available. Please open the menu again.")
         return
 
     label = format_duration(mins)
     cfg = get_tier_config(mins)
     if cfg["limit"] is None:
-        batch_perk = f"₹{cfg['price']}/batch (Unlimited ♾️)"
-    elif cfg["limit"] > 0:
-        batch_perk = f"₹{cfg['price']}/batch (Max {cfg['limit']} Batches)"
+        perk_desc = f"Includes {cfg['stars']} Stars/batch (Unlimited discounted batches)."
     else:
-        batch_perk = f"₹{NON_VIP_BATCH_PRICE}/batch"
+        perk_desc = f"Includes {cfg['stars']} Stars/batch (up to {cfg['limit']} discounted batches)."
 
-    markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("📩 Send Gift Card Code (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}"))
-    markup.add(InlineKeyboardButton("✅ I Have Sent Gift Card Code", callback_data=f"intl_paid_{ch_id}_{mins}_{gc_inr}"))
-    markup.add(InlineKeyboardButton("⬅️ Back to International Plans", callback_data=f"intl_menu_{ch_id}"))
+    payload = f"svip|{ch_id}|{mins}|{stars_amt}"
+    try:
+        bot.send_invoice(
+            chat_id=call.message.chat.id,
+            title=f"{label} VIP — {ch_data['name']}",
+            description=f"Instant one-time invite link to {ch_data['name']} for {label}. {perk_desc}",
+            invoice_payload=payload,
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label=f"{label} VIP Access", amount=stars_amt)]
+        )
+    except Exception as e:
+        bot.send_message(call.message.chat.id, "❌ Unable to create Stars invoice right now. Please try again or contact Admin.")
+        bot.send_message(ADMIN_ID, f"❌ Stars VIP invoice error for user {call.from_user.id}: {e}")
 
-    bot.send_message(
-        call.message.chat.id,
-        f"🌍 <b>International VIP Payment</b>\n\n"
-        f"📦 <b>Plan:</b> {esc(label)} VIP\n"
-        f"🎁 <b>Gift Card Required:</b> Amazon.in (India) E-Gift Card — <b>₹{esc(gc_inr)} INR</b>\n"
-        f"🎟 <b>Extra Batch Perk:</b> {esc(batch_perk)}\n\n"
-        f"⚠️ <b>IMPORTANT:</b> Buy only <b>Amazon.in (India / INR)</b> E-Gift Card. <i>Amazon.com (USD) cards cannot be redeemed in India!</i>\n\n"
-        f"📌 <b>Payment Steps:</b>\n"
-        f"1️⃣ Buy a <b>₹{esc(gc_inr)} Amazon Pay E-Gift Card (India)</b> from <b>amazon.in</b> (using International Visa/Mastercard) or trusted sites like SEAGM / Coinsbee.\n"
-        f"2️⃣ Send the <b>14-character Claim Code</b> to Admin DM using the button below.\n"
-        f"3️⃣ Tap <b>'✅ I Have Sent Gift Card Code'</b> below for approval.",
-        reply_markup=markup,
-        parse_mode="HTML"
-    )
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('intl_paid_'))
-def cb_intl_paid(call):
+@bot.callback_query_handler(func=lambda call: call.data.startswith('stars_ep_'))
+def cb_stars_ep_invoice(call):
     bot.answer_callback_query(call.id)
-    _, _, ch_id, mins, gc_inr = call.data.split('_')
-    user = call.from_user
-    ch_data = channels_col.find_one({"channel_id": int(ch_id)})
-    if not ch_data:
-        bot.send_message(call.message.chat.id, "❌ Channel not found.")
+    b_id = call.data.split('_')[2]
+    b_data = batches_col.find_one({"batch_id": b_id})
+    if not b_data:
+        bot.send_message(call.message.chat.id, "❌ This episode batch is no longer available.")
         return
 
-    label = format_duration(mins)
+    info = get_user_batch_info(call.from_user.id)
+    stars_price = int(info["stars_price"])
+    disc_flag = "1" if info["is_discounted"] else "0"
+    payload = f"sep|{b_id}|{stars_price}|{disc_flag}"
+
+    try:
+        bot.send_invoice(
+            chat_id=call.message.chat.id,
+            title=f"{b_data['series_name']} — {b_data['batch_name']}",
+            description=f"Instant delivery of 3 advance episodes ({info['tier_label']}).",
+            invoice_payload=payload,
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label="3-Episode Batch", amount=stars_price)]
+        )
+    except Exception as e:
+        bot.send_message(call.message.chat.id, "❌ Unable to create Stars invoice right now. Please try again or contact Admin.")
+        bot.send_message(ADMIN_ID, f"❌ Stars Episode invoice error for user {call.from_user.id}: {e}")
+
+@bot.pre_checkout_query_handler(func=lambda query: True)
+def handle_pre_checkout(query):
+    try:
+        if query.currency != "XTR":
+            bot.answer_pre_checkout_query(query.id, ok=False, error_message="Only Telegram Stars (XTR) payments are accepted here.")
+            return
+
+        parts = (query.invoice_payload or "").split("|")
+        kind = parts[0] if parts else ""
+
+        if kind == "svip" and len(parts) == 4:
+            ch_id, mins, expected_stars = int(parts[1]), int(parts[2]), int(parts[3])
+            valid = any(p[0] == mins and p[1] == expected_stars for p in STARS_VIP_PLANS)
+            ch_data = channels_col.find_one({"channel_id": ch_id})
+            if not valid or not ch_data or query.total_amount != expected_stars:
+                bot.answer_pre_checkout_query(query.id, ok=False, error_message="This VIP plan is outdated. Please reopen the VIP menu.")
+                return
+            bot.answer_pre_checkout_query(query.id, ok=True)
+            return
+
+        elif kind == "sep" and len(parts) == 4:
+            b_id, expected_stars = parts[1], int(parts[2])
+            b_data = batches_col.find_one({"batch_id": b_id})
+            if not b_data:
+                bot.answer_pre_checkout_query(query.id, ok=False, error_message="Sorry, this episode batch is no longer available.")
+                return
+            info = get_user_batch_info(query.from_user.id)
+            if query.total_amount != int(info["stars_price"]) or expected_stars != int(info["stars_price"]):
+                bot.answer_pre_checkout_query(
+                    query.id,
+                    ok=False,
+                    error_message=f"Price updated to {info['stars_price']} Stars (your discounted limit or VIP status changed). Please select the batch again."
+                )
+                return
+            bot.answer_pre_checkout_query(query.id, ok=True)
+            return
+
+        bot.answer_pre_checkout_query(query.id, ok=False, error_message="Invalid payment payload. Please try again from the menu.")
+    except Exception as e:
+        try:
+            bot.answer_pre_checkout_query(query.id, ok=False, error_message="Temporary error verifying order. Please try again.")
+        except:
+            pass
+        bot.send_message(ADMIN_ID, f"⚠️ Pre-checkout error: {e}")
+
+@bot.message_handler(content_types=['successful_payment'])
+def handle_successful_payment(message):
+    sp = message.successful_payment
+    if not sp or sp.currency != "XTR":
+        return
+
+    user = message.from_user
+    u_id = user.id
     uname = f"@{user.username}" if user.username else "No Username"
+    charge_id = sp.telegram_payment_charge_id
+    stars_paid = int(sp.total_amount)
+    payload = sp.invoice_payload or ""
+    parts = payload.split("|")
+    kind = parts[0] if parts else ""
+    now = datetime.now().timestamp()
 
-    markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("✅ Approve VIP (After Redeem)", callback_data=f"app_{user.id}_{ch_id}_{mins}"))
-    markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"intl_rej_{user.id}"))
+    with stars_lock:
+        if stars_payments_col.find_one({"charge_id": charge_id}):
+            return
+        stars_payments_col.insert_one({
+            "charge_id": charge_id,
+            "user_id": u_id,
+            "username": uname,
+            "kind": kind,
+            "payload": payload,
+            "stars": stars_paid,
+            "currency": sp.currency,
+            "status": "processing",
+            "created_at": now
+        })
 
-    bot.send_message(
-        ADMIN_ID,
-        f"🌍 <b>International VIP Verification (Amazon.in Gift Card)!</b>\n\n"
-        f"👤 User: {esc(user.first_name)} ({esc(uname)})\n"
-        f"🆔 User ID: <code>{user.id}</code>\n"
-        f"📢 Channel: {esc(ch_data['name'])}\n"
-        f"📦 Plan: {esc(label)} VIP\n"
-        f"🎁 Gift Card Value: <b>₹{esc(gc_inr)} (Amazon.in INR)</b>\n\n"
-        f"⚠️ <b>Note:</b> Pehle apne Amazon app me claim code <b>REDEEM</b> karke ₹{esc(gc_inr)} balance add hone do, uske baad hi Approve dabao:",
-        reply_markup=markup,
-        parse_mode="HTML"
-    )
+    # --- DELIVER VIP PLAN ---
+    if kind == "svip" and len(parts) == 4:
+        ch_id, mins = int(parts[1]), int(parts[2])
+        ch_data = channels_col.find_one({"channel_id": ch_id})
+        ch_name = ch_data["name"] if ch_data else str(ch_id)
 
-    u_markup = InlineKeyboardMarkup().add(
-        InlineKeyboardButton("📩 Send Gift Card Code (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}")
-    )
-    bot.send_message(
-        call.message.chat.id,
-        "✅ <b>Your Gift Card verification request has been sent!</b>\n\n"
-        "📩 Please make sure you have sent your <b>Amazon.in (INR) Gift Card claim code</b> to Admin DM using the button below.\n\n"
-        "⏳ Once redeemed &amp; verified, your VIP channel invite link will be sent right here <b>within 12 hours</b>.",
-        reply_markup=u_markup,
-        parse_mode="HTML"
-    )
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('intl_rej_') and call.from_user.id == ADMIN_ID)
-def cb_intl_reject(call):
-    bot.answer_callback_query(call.id)
-    u_id = int(call.data.split('_')[2])
-    try:
-        u_markup = InlineKeyboardMarkup().add(
-            InlineKeyboardButton("📩 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")
-        )
-        bot.send_message(
-            u_id,
-            "❌ Your Amazon.in Gift Card code could not be verified (invalid, already used, or not an Amazon.in INR card). Please contact Admin DM.",
-            reply_markup=u_markup
-        )
-        bot.edit_message_text(f"❌ Rejected International Gift Card payment for user {u_id}.", call.message.chat.id, call.message.message_id)
-    except Exception as e:
-        bot.send_message(ADMIN_ID, f"❌ Error: {e}")
-
-# --- BOT WALLET TOP-UP FLOW (AMAZON.IN GIFT CARD) ---
-
-@bot.callback_query_handler(func=lambda call: call.data == "wallet_menu")
-def cb_wallet_menu(call):
-    bot.answer_callback_query(call.id)
-    show_wallet_menu(call.message.chat.id, call.from_user.id)
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('wtop_sel_'))
-def cb_wallet_topup_select(call):
-    bot.answer_callback_query(call.id)
-    amt = int(call.data.split('_')[2])
-    if amt not in WALLET_TOPUP_AMOUNTS:
-        bot.send_message(call.message.chat.id, "❌ Invalid top-up amount.")
+        try:
+            invite_link, label, quota_msg = grant_vip_access(u_id, ch_id, mins)
+            stars_payments_col.update_one(
+                {"charge_id": charge_id},
+                {"$set": {"status": "delivered", "item_label": f"{label} VIP ({ch_name})", "delivered_at": datetime.now().timestamp()}}
+            )
+            bot.send_message(
+                u_id,
+                f"🥳 <b>Telegram Stars Payment Confirmed!</b>\n\n"
+                f"⭐ <b>Paid:</b> {stars_paid} Stars\n"
+                f"📦 <b>Subscription:</b> {esc(label)} VIP\n"
+                f"{quota_msg}"
+                f"🔗 <b>Join Link:</b> {invite_link}\n\n"
+                f"⚠️ Note: This link is for one-time use and your access will expire in {esc(label)}. "
+                f"(If you are already in the channel, your upgraded plan &amp; batch quota are now active!)",
+                parse_mode="HTML"
+            )
+            bot.send_message(
+                ADMIN_ID,
+                f"⭐ <b>Auto VIP Delivered (Telegram Stars)!</b>\n\n"
+                f"👤 User: {esc(user.first_name)} ({esc(uname)})\n"
+                f"🆔 User ID: <code>{u_id}</code>\n"
+                f"📢 Channel: {esc(ch_name)}\n"
+                f"📦 Plan: {esc(label)} VIP\n"
+                f"⭐ Received: <b>{stars_paid} Stars</b>\n"
+                f"🧾 Charge ID: <code>{esc(charge_id)}</code>",
+                parse_mode="HTML"
+            )
+        except Exception as e:
+            stars_payments_col.update_one({"charge_id": charge_id}, {"$set": {"status": "delivery_error", "error": str(e)}})
+            u_markup = InlineKeyboardMarkup().add(
+                InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")
+            )
+            bot.send_message(
+                u_id,
+                "⚠️ Your Stars payment was received, but generating the invite link hit a temporary error. "
+                "Admin has been notified and will send your link shortly (or refund your Stars).",
+                reply_markup=u_markup
+            )
+            bot.send_message(
+                ADMIN_ID,
+                f"🚨 <b>Stars VIP Delivery Failed!</b>\n\n"
+                f"User: <code>{u_id}</code> | Paid: {stars_paid} ⭐\n"
+                f"Error: {esc(e)}\n"
+                f"Refund cmd if needed: <code>/refund {u_id} {esc(charge_id)}</code>",
+                parse_mode="HTML"
+            )
         return
 
-    markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("📩 Send Gift Card Code (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}"))
-    markup.add(InlineKeyboardButton("✅ I Have Sent Gift Card Code", callback_data=f"wtop_paid_{amt}"))
-    markup.add(InlineKeyboardButton("⬅️ Back to Wallet", callback_data="wallet_menu"))
+    # --- DELIVER 3-EPISODE BATCH ---
+    if kind == "sep" and len(parts) == 4:
+        b_id = parts[1]
+        b_data = batches_col.find_one({"batch_id": b_id})
+        if not b_data:
+            stars_payments_col.update_one({"charge_id": charge_id}, {"$set": {"status": "batch_missing"}})
+            bot.send_message(u_id, "⚠️ This batch was just removed. Admin has been notified to refund your Stars.")
+            bot.send_message(
+                ADMIN_ID,
+                f"🚨 <b>Stars Batch Missing!</b> User <code>{u_id}</code> paid {stars_paid} ⭐ for deleted batch {esc(b_id)}.\n"
+                f"Refund cmd: <code>/refund {u_id} {esc(charge_id)}</code>",
+                parse_mode="HTML"
+            )
+            return
 
-    bot.send_message(
-        call.message.chat.id,
-        f"💰 <b>Wallet Top-Up — ₹{amt}</b>\n\n"
-        f"🎁 <b>Gift Card Required:</b> Amazon.in (India) E-Gift Card — <b>₹{amt} INR</b>\n"
-        f"💵 <b>Wallet Credit You Get:</b> ₹{amt} (Use anytime for Extra 3-Episode Batches)\n\n"
-        f"⚠️ <b>IMPORTANT:</b> Buy only <b>Amazon.in (India / INR)</b> E-Gift Card. <i>Amazon.com (USD) cards cannot be redeemed in India!</i>\n\n"
-        f"📌 <b>Steps:</b>\n"
-        f"1️⃣ Buy a <b>₹{amt} Amazon Pay E-Gift Card (India)</b> from <b>amazon.in</b> (International Visa/Mastercard) or trusted sites like SEAGM / Coinsbee.\n"
-        f"2️⃣ Send the <b>14-character Claim Code</b> to Admin DM using the button below.\n"
-        f"3️⃣ Tap <b>'✅ I Have Sent Gift Card Code'</b> below for approval.",
-        reply_markup=markup,
-        parse_mode="HTML"
-    )
+        info = get_user_batch_info(u_id)
+        try:
+            bot.send_message(
+                u_id,
+                f"🥳 <b>Telegram Stars Payment Confirmed!</b>\n\n"
+                f"⭐ <b>Paid:</b> {stars_paid} Stars\n"
+                f"📺 <b>Series:</b> {esc(b_data['series_name'])}\n"
+                f"📦 <b>Batch:</b> {esc(b_data['batch_name'])}\n\n"
+                f"🎬 Sending your 3 episodes below...",
+                parse_mode="HTML"
+            )
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('wtop_paid_'))
-def cb_wallet_topup_paid(call):
-    bot.answer_callback_query(call.id)
-    amt = int(call.data.split('_')[2])
-    if amt not in WALLET_TOPUP_AMOUNTS:
-        bot.send_message(call.message.chat.id, "❌ Invalid top-up amount.")
-        return
+            for idx, f in enumerate(b_data['files'], start=1):
+                cap = f.get('caption') or f"{b_data['series_name']} | {b_data['batch_name']} (File {idx}/3)"
+                if f['type'] == 'video':
+                    bot.send_video(u_id, f['file_id'], caption=cap, protect_content=True)
+                else:
+                    bot.send_document(u_id, f['file_id'], caption=cap, protect_content=True)
 
-    user = call.from_user
+            if info["is_discounted"] and info["sub_id"]:
+                users_col.update_one(
+                    {"_id": info["sub_id"], "cycle_id": info["cycle_id"]},
+                    {"$inc": {"discounted_batches_used": 1}}
+                )
 
-    existing_pending = wallet_requests_col.find_one({
-        "user_id": user.id,
-        "status": "pending"
-    })
-    if existing_pending:
-        bot.send_message(
-            call.message.chat.id,
-            f"⏳ You already have a pending Wallet Top-Up request (₹{existing_pending['amount']}). Please wait for Admin verification."
-        )
-        return
+            ep_requests_col.insert_one({
+                "req_id": uuid.uuid4().hex[:10],
+                "user_id": u_id,
+                "batch_id": b_id,
+                "series_name": b_data['series_name'],
+                "batch_name": b_data['batch_name'],
+                "price": info["price"],
+                "stars_paid": stars_paid,
+                "tier_label": info["tier_label"],
+                "is_discounted": info["is_discounted"],
+                "sub_id": info["sub_id"],
+                "cycle_id": info["cycle_id"],
+                "payment_method": "stars",
+                "charge_id": charge_id,
+                "status": "approved",
+                "created_at": now,
+                "processed_at": datetime.now().timestamp()
+            })
 
-    req_id = uuid.uuid4().hex[:10]
-    wallet_requests_col.insert_one({
-        "req_id": req_id,
-        "user_id": user.id,
-        "amount": amt,
-        "status": "pending",
-        "created_at": datetime.now().timestamp()
-    })
+            stars_payments_col.update_one(
+                {"charge_id": charge_id},
+                {"$set": {
+                    "status": "delivered",
+                    "item_label": f"{b_data['series_name']} - {b_data['batch_name']}",
+                    "delivered_at": datetime.now().timestamp()
+                }}
+            )
 
-    uname = f"@{user.username}" if user.username else "No Username"
-    cur_bal = get_wallet_balance(user.id)
-
-    markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton(f"✅ Approve & Add ₹{amt}", callback_data=f"wapp_{req_id}"))
-    markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"wrej_{req_id}"))
-
-    bot.send_message(
-        ADMIN_ID,
-        f"💰 <b>Wallet Top-Up Verification (Amazon.in Gift Card)!</b>\n\n"
-        f"👤 User: {esc(user.first_name)} ({esc(uname)})\n"
-        f"🆔 User ID: <code>{user.id}</code>\n"
-        f"💵 Current Wallet Balance: ₹{cur_bal}\n"
-        f"🎁 Top-Up Gift Card: <b>₹{amt} (Amazon.in INR)</b>\n\n"
-        f"⚠️ <b>Note:</b> Pehle apne Amazon app me claim code <b>REDEEM</b> karke ₹{amt} balance add hone do, uske baad hi Approve dabao:",
-        reply_markup=markup,
-        parse_mode="HTML"
-    )
-
-    u_markup = InlineKeyboardMarkup().add(
-        InlineKeyboardButton("📩 Send Gift Card Code (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}")
-    )
-    bot.send_message(
-        call.message.chat.id,
-        f"✅ <b>Your ₹{amt} Wallet Top-Up request has been sent!</b>\n\n"
-        f"📩 Please make sure you have sent your <b>Amazon.in (INR) Gift Card claim code</b> to Admin DM using the button below.\n\n"
-        f"⏳ Once redeemed &amp; verified (<b>within 12 hours</b>), ₹{amt} will be credited to your Bot Wallet!",
-        reply_markup=u_markup,
-        parse_mode="HTML"
-    )
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('wapp_') and call.from_user.id == ADMIN_ID)
-def cb_wallet_approve(call):
-    bot.answer_callback_query(call.id)
-    req_id = call.data.split('_')[1]
-    req = wallet_requests_col.find_one_and_update(
-        {"req_id": req_id, "status": "pending"},
-        {"$set": {"status": "approved", "processed_at": datetime.now().timestamp()}}
-    )
-    if not req:
-        existing = wallet_requests_col.find_one({"req_id": req_id})
-        st = existing["status"] if existing else "not found"
-        bot.send_message(ADMIN_ID, f"⚠️ Wallet request already processed ({st}).")
-        return
-
-    u_id = req["user_id"]
-    amt = int(req["amount"])
-
-    with wallet_lock:
-        updated = wallets_col.find_one_and_update(
-            {"user_id": u_id},
-            {"$inc": {"balance": amt}, "$set": {"updated_at": datetime.now().timestamp()}},
-            upsert=True,
-            return_document=ReturnDocument.AFTER
-        )
-        new_bal = int(updated["balance"])
-
-    try:
-        u_markup = InlineKeyboardMarkup().add(
-            InlineKeyboardButton("🎬 Buy Extra Episodes Now", callback_data="ep_menu")
-        )
-        bot.send_message(
-            u_id,
-            f"🥳 <b>Wallet Top-Up Approved!</b>\n\n"
-            f"➕ <b>Added:</b> ₹{amt}\n"
-            f"💰 <b>New Wallet Balance:</b> ₹{new_bal}\n\n"
-            f"Tap below to unlock any 3-Episode Batch instantly from your Wallet:",
-            reply_markup=u_markup,
-            parse_mode="HTML"
-        )
-        bot.edit_message_text(
-            f"✅ Approved Wallet Top-Up: Added ₹{amt} to user {u_id} (New Balance: ₹{new_bal}).",
-            call.message.chat.id,
-            call.message.message_id
-        )
-    except Exception as e:
-        bot.send_message(ADMIN_ID, f"✅ Balance ₹{amt} added (New Balance: ₹{new_bal}), but failed to message user {u_id}: {e}")
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('wrej_') and call.from_user.id == ADMIN_ID)
-def cb_wallet_reject(call):
-    bot.answer_callback_query(call.id)
-    req_id = call.data.split('_')[1]
-    req = wallet_requests_col.find_one_and_update(
-        {"req_id": req_id, "status": "pending"},
-        {"$set": {"status": "rejected", "processed_at": datetime.now().timestamp()}}
-    )
-    if not req:
-        bot.send_message(ADMIN_ID, "⚠️ Wallet request already processed.")
-        return
-
-    u_id = req["user_id"]
-    try:
-        u_markup = InlineKeyboardMarkup().add(
-            InlineKeyboardButton("📩 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")
-        )
-        bot.send_message(
-            u_id,
-            "❌ Your Amazon.in Gift Card code for Wallet Top-Up could not be verified (invalid, already used, or not an Amazon.in INR card). Please contact Admin DM.",
-            reply_markup=u_markup
-        )
-        bot.edit_message_text(f"❌ Rejected Wallet Top-Up (₹{req['amount']}) for user {u_id}.", call.message.chat.id, call.message.message_id)
-    except Exception as e:
-        bot.send_message(ADMIN_ID, f"❌ Error: {e}")
+            bot.send_message(
+                ADMIN_ID,
+                f"⭐ <b>Auto 3-Episode Batch Delivered (Stars)!</b>\n\n"
+                f"👤 User: {esc(user.first_name)} ({esc(uname)})\n"
+                f"🆔 User ID: <code>{u_id}</code>\n"
+                f"📺 Series: {esc(b_data['series_name'])}\n"
+                f"📦 Batch: {esc(b_data['batch_name'])}\n"
+                f"⭐ Received: <b>{stars_paid} Stars</b>\n"
+                f"🧾 Charge ID: <code>{esc(charge_id)}</code>",
+                parse_mode="HTML"
+            )
+        except Exception as e:
+            stars_payments_col.update_one({"charge_id": charge_id}, {"$set": {"status": "delivery_error", "error": str(e)}})
+            u_markup = InlineKeyboardMarkup().add(
+                InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}")
+            )
+            bot.send_message(
+                u_id,
+                "⚠️ Your Stars payment was received, but sending the episodes hit a temporary error. "
+                "Admin has been notified and will send your episodes or refund your Stars.",
+                reply_markup=u_markup
+            )
+            bot.send_message(
+                ADMIN_ID,
+                f"🚨 <b>Stars Episode Delivery Failed!</b>\n\n"
+                f"User: <code>{u_id}</code> | Paid: {stars_paid} ⭐ | Batch: {esc(b_data['series_name'])} - {esc(b_data['batch_name'])}\n"
+                f"Error: {esc(e)}\n"
+                f"Refund cmd if needed: <code>/refund {u_id} {esc(charge_id)}</code>",
+                parse_mode="HTML"
+            )
 
 # --- VIP CHANNEL MANAGEMENT ---
 
@@ -824,17 +868,18 @@ def user_pays(call):
 
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton("📸 Send Screenshot (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}"))
-    markup.add(InlineKeyboardButton("✅ I Have Paid", callback_data=f"paid_{ch_id}_{mins}"))
+    markup.add(InlineKeyboardButton("✅ I Have Paid (India UPI)", callback_data=f"paid_{ch_id}_{mins}"))
+    markup.add(InlineKeyboardButton("⭐ Outside India? Pay with Telegram Stars", callback_data=f"stars_menu_{ch_id}"))
 
     caption = (
         f"📦 <b>Plan:</b> {esc(label)} VIP\n"
-        f"💰 <b>Price:</b> ₹{esc(price)}\n"
+        f"💰 <b>Price:</b> ₹{esc(price)} (India UPI)\n"
         f"🎟 <b>Extra Batch Perk:</b> {esc(batch_perk)}\n"
         f"📲 <b>UPI ID:</b> <code>{esc(UPI_ID)}</code>\n\n"
         f"📌 <b>Payment Steps:</b>\n"
         f"1️⃣ Scan the QR code or pay on the UPI ID above.\n"
         f"2️⃣ Send your payment screenshot to Admin DM using the button below.\n"
-        f"3️⃣ Click <b>'✅ I Have Paid'</b> below for approval."
+        f"3️⃣ Click <b>'✅ I Have Paid (India UPI)'</b> below for approval."
     )
 
     bot.send_photo(call.message.chat.id, qr_url, caption=caption, reply_markup=markup, parse_mode="HTML")
@@ -883,44 +928,15 @@ def approve_now(call):
     bot.answer_callback_query(call.id)
     _, u_id, ch_id, mins = call.data.split('_')
     u_id, ch_id, mins = int(u_id), int(ch_id), int(mins)
-    label = format_duration(mins)
-    cfg = get_tier_config(mins)
 
     try:
-        try:
-            bot.unban_chat_member(ch_id, u_id, only_if_banned=True)
-        except:
-            pass
-
-        expiry_datetime = datetime.now() + timedelta(minutes=mins)
-        expiry_ts = int(expiry_datetime.timestamp())
-        new_cycle_id = uuid.uuid4().hex[:8]
-
-        link = bot.create_chat_invite_link(ch_id, member_limit=1, expire_date=expiry_ts)
-        users_col.update_one(
-            {"user_id": u_id, "channel_id": ch_id},
-            {"$set": {
-                "expiry": expiry_datetime.timestamp(),
-                "plan_mins": mins,
-                "discounted_batches_used": 0,
-                "cycle_id": new_cycle_id
-            }},
-            upsert=True
-        )
-
-        if cfg["limit"] is None:
-            quota_msg = f"🎟 <b>Extra Batch Benefit:</b> ₹{cfg['price']}/batch (Unlimited ♾️)\n\n"
-        elif cfg["limit"] > 0:
-            quota_msg = f"🎟 <b>Extra Batch Benefit:</b> ₹{cfg['price']}/batch (Max {cfg['limit']} Batches)\n\n"
-        else:
-            quota_msg = ""
-
+        invite_link, label, quota_msg = grant_vip_access(u_id, ch_id, mins)
         bot.send_message(
             u_id,
             f"🥳 <b>Payment Approved!</b>\n\n"
             f"📦 <b>Subscription:</b> {esc(label)} VIP\n"
             f"{quota_msg}"
-            f"🔗 <b>Join Link:</b> {link.invite_link}\n\n"
+            f"🔗 <b>Join Link:</b> {invite_link}\n\n"
             f"⚠️ Note: This link is for one-time use and your access will expire in {esc(label)}. "
             f"(If you are already in the channel, your upgraded plan &amp; batch quota are now active!)",
             parse_mode="HTML"
@@ -1048,11 +1064,10 @@ def cb_delete_series(call):
     else:
         bot.edit_message_text("❌ Series already deleted.", call.message.chat.id, call.message.message_id)
 
-# --- USER: BUY EXTRA EPISODES FLOW ---
+# --- USER: BUY EXTRA EPISODES FLOW (UPI + TELEGRAM STARS) ---
 
 def show_series_menu(chat_id, user_id, edit_msg_id=None):
     info = get_user_batch_info(user_id)
-    bal = get_wallet_balance(user_id)
     series_list = list(series_col.find({}))
 
     markup = InlineKeyboardMarkup()
@@ -1076,16 +1091,11 @@ def show_series_menu(chat_id, user_id, edit_msg_id=None):
         elif not info["is_vip"]:
             markup.add(InlineKeyboardButton("👑 Join VIP for Heavy Discount", callback_data=f"vip_menu_{info['channel_id']}"))
 
-    wallet_btn_label = f"💰 My Wallet (₹{bal}) — Top Up" if bal > 0 else "🌍 Wallet Top-Up (Outside India Gift Card)"
-    markup.add(InlineKeyboardButton(wallet_btn_label, callback_data="wallet_menu"))
-
     quota_line = format_quota_line(info)
-    wallet_line = f"💰 <b>Wallet Balance:</b> ₹{bal}\n" if bal > 0 else ""
-
     if info["quota_exhausted"]:
-        tip_line = "\n⚠️ <i>Your discounted batch limit for this plan is used up. Buy at ₹59 or upgrade your VIP plan for more discounted batches!</i>"
+        tip_line = "\n⚠️ <i>Your discounted batch limit for this plan is used up. Buy at ₹59 / 60 ⭐ or upgrade your VIP plan!</i>"
     elif not info["is_vip"]:
-        tip_line = "\n💡 <i>Tip: Join VIP Membership to get 3-episode batches starting from just ₹6!</i>"
+        tip_line = "\n💡 <i>Tip: Join VIP Membership to get 3-episode batches starting from just ₹6 (10 ⭐)!</i>"
     else:
         tip_line = ""
 
@@ -1093,8 +1103,7 @@ def show_series_menu(chat_id, user_id, edit_msg_id=None):
         f"🎬 <b>Buy Extra Episodes (3-Episode Batches)</b>\n\n"
         f"🏷 <b>Your Plan:</b> {esc(info['tier_label'])}\n"
         f"{quota_line}"
-        f"{wallet_line}"
-        f"💰 <b>Your Price:</b> ₹{info['price']} per 3-Episode Batch"
+        f"💰 <b>Your Price:</b> ₹{info['price']} (India UPI) | <b>{info['stars_price']} ⭐</b> (Outside India)"
         f"{tip_line}\n\n"
         f"👇 Select a Series below:"
     )
@@ -1124,24 +1133,20 @@ def cb_select_series(call):
         return
 
     info = get_user_batch_info(call.from_user.id)
-    bal = get_wallet_balance(call.from_user.id)
     batches = list(batches_col.find({"series_id": s_id}))
 
     markup = InlineKeyboardMarkup()
     for b in batches:
-        markup.add(InlineKeyboardButton(f"📦 {b['batch_name']} — ₹{info['price']}", callback_data=f"epb_{b['batch_id']}"))
+        markup.add(InlineKeyboardButton(f"📦 {b['batch_name']} — ₹{info['price']} / {info['stars_price']} ⭐", callback_data=f"epb_{b['batch_id']}"))
     if info["quota_exhausted"] and info["channel_id"]:
         markup.add(InlineKeyboardButton("⬆️ Upgrade VIP Plan", callback_data=f"vip_menu_{info['channel_id']}"))
     markup.add(InlineKeyboardButton("⬅️ Back to Series", callback_data="ep_menu_back"))
 
     quota_line = format_quota_line(info)
-    wallet_line = f"💰 <b>Wallet Balance:</b> ₹{bal}\n" if bal > 0 else ""
-
     bot.edit_message_text(
         f"📺 <b>Series:</b> {esc(s_data['name'])}\n"
         f"🏷 <b>Your Tier:</b> {esc(info['tier_label'])}\n"
-        f"{quota_line}"
-        f"{wallet_line}\n"
+        f"{quota_line}\n"
         f"👇 Select a 3-Episode Batch to buy:",
         call.message.chat.id,
         call.message.message_id,
@@ -1160,199 +1165,33 @@ def cb_buy_batch(call):
 
     info = get_user_batch_info(call.from_user.id)
     price = info["price"]
-    bal = get_wallet_balance(call.from_user.id)
+    stars_price = info["stars_price"]
     qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=upi://pay?pa={UPI_ID}%26am={price}%26cu=INR"
 
     markup = InlineKeyboardMarkup()
-    if bal >= price:
-        markup.add(InlineKeyboardButton(f"⚡ Pay ₹{price} from Wallet (Instant Delivery)", callback_data=f"wpay_{b_id}_{price}"))
+    markup.add(InlineKeyboardButton(f"⭐ Pay {stars_price} Stars (Outside India / Instant)", callback_data=f"stars_ep_{b_id}"))
     markup.add(InlineKeyboardButton("📸 Send Screenshot (DM Admin)", url=f"https://t.me/{CONTACT_USERNAME}"))
-    markup.add(InlineKeyboardButton("✅ I Have Paid (UPI)", callback_data=f"eppaid_{b_id}_{price}"))
-    if bal < price:
-        topup_label = f"💰 Top-Up Wallet (Bal: ₹{bal} | Gift Card)" if bal > 0 else "🌍 Outside India? Top-Up Wallet (Gift Card)"
-        markup.add(InlineKeyboardButton(topup_label, callback_data="wallet_menu"))
+    markup.add(InlineKeyboardButton("✅ I Have Paid (India UPI)", callback_data=f"eppaid_{b_id}_{price}"))
     if info["quota_exhausted"] and info["channel_id"]:
         markup.add(InlineKeyboardButton("⬆️ Upgrade VIP for Discount", callback_data=f"vip_menu_{info['channel_id']}"))
 
     quota_line = format_quota_line(info)
-    wallet_line = f"💵 <b>Your Wallet Balance:</b> ₹{bal}\n" if bal > 0 else ""
-
-    if bal >= price:
-        wallet_tip = f"⚡ <b>Have Wallet Balance?</b> Tap <b>'Pay ₹{price} from Wallet'</b> below for instant auto-delivery!\n\n"
-    else:
-        wallet_tip = ""
-
     caption = (
         f"📺 <b>Series:</b> {esc(b_data['series_name'])}\n"
         f"📦 <b>Batch:</b> {esc(b_data['batch_name'])} (3 Episodes)\n"
         f"🏷 <b>Your Plan:</b> {esc(info['tier_label'])}\n"
         f"{quota_line}"
-        f"{wallet_line}"
-        f"💰 <b>Price:</b> ₹{price}\n"
+        f"💰 <b>India UPI Price:</b> ₹{price}\n"
+        f"⭐ <b>Outside India (Stars):</b> {stars_price} Stars (Instant Delivery)\n"
         f"📲 <b>UPI ID:</b> <code>{esc(UPI_ID)}</code>\n\n"
-        f"{wallet_tip}"
-        f"📌 <b>India UPI Steps:</b>\n"
-        f"1️⃣ Scan the QR code or pay on the UPI ID above.\n"
-        f"2️⃣ Send your payment screenshot to Admin DM using the button below.\n"
-        f"3️⃣ Click <b>'✅ I Have Paid (UPI)'</b> below for approval."
+        f"🌍 <b>Outside India (PK / BD / USA)?</b> Tap <b>'⭐ Pay {stars_price} Stars'</b> below to get episodes immediately!\n\n"
+        f"🇮🇳 <b>India UPI Steps:</b>\n"
+        f"1️⃣ Scan QR or pay on UPI ID above.\n"
+        f"2️⃣ Send screenshot to Admin DM.\n"
+        f"3️⃣ Tap <b>'✅ I Have Paid (India UPI)'</b> below."
     )
 
     bot.send_photo(call.message.chat.id, qr_url, caption=caption, reply_markup=markup, parse_mode="HTML")
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith('wpay_'))
-def cb_wallet_pay_batch(call):
-    bot.answer_callback_query(call.id)
-    parts = call.data.split('_')
-    b_id = parts[1]
-    quoted_price = int(parts[2]) if len(parts) > 2 else None
-    user = call.from_user
-
-    b_data = batches_col.find_one({"batch_id": b_id})
-    if not b_data:
-        bot.send_message(call.message.chat.id, "❌ This episode batch is no longer available.")
-        return
-
-    now = datetime.now().timestamp()
-    req_id = uuid.uuid4().hex[:10]
-    quota_incremented = False
-
-    with wallet_lock:
-        # Guard against accidental double-tap within 20 seconds
-        recent = ep_requests_col.find_one({
-            "user_id": user.id,
-            "batch_id": b_id,
-            "payment_method": "wallet",
-            "status": "approved",
-            "created_at": {"$gt": now - 20}
-        })
-        if recent:
-            bot.send_message(call.message.chat.id, "⏳ This batch was just unlocked from your Wallet! Check your episodes above.")
-            return
-
-        info = get_user_batch_info(user.id)
-        price = info["price"]
-
-        # Block bypass if discounted quota ran out after old message was opened
-        if quoted_price is not None and quoted_price != price:
-            warn_markup = InlineKeyboardMarkup()
-            if info["channel_id"]:
-                warn_markup.add(InlineKeyboardButton("⬆️ Upgrade VIP Plan", callback_data=f"vip_menu_{info['channel_id']}"))
-            warn_markup.add(InlineKeyboardButton("🎬 Back to Extra Episodes", callback_data="ep_menu"))
-            bot.send_message(
-                call.message.chat.id,
-                f"⚠️ <b>Price Updated!</b>\n\n"
-                f"Your discounted batch quota is now full (or your VIP status changed). "
-                f"Current price for this batch is <b>₹{price}</b>.\n\n"
-                f"Please select the batch again to view the updated price, or upgrade your VIP plan.",
-                reply_markup=warn_markup,
-                parse_mode="HTML"
-            )
-            return
-
-        # Atomic wallet deduction only if sufficient balance
-        updated_wallet = wallets_col.find_one_and_update(
-            {"user_id": user.id, "balance": {"$gte": price}},
-            {"$inc": {"balance": -price}, "$set": {"updated_at": now}},
-            return_document=ReturnDocument.AFTER
-        )
-        if not updated_wallet:
-            cur_bal = get_wallet_balance(user.id)
-            topup_markup = InlineKeyboardMarkup().add(
-                InlineKeyboardButton("💰 Top-Up Wallet", callback_data="wallet_menu")
-            )
-            bot.send_message(
-                call.message.chat.id,
-                f"❌ <b>Insufficient Wallet Balance!</b>\n\n"
-                f"💰 Needed: ₹{price}\n"
-                f"💵 Your Balance: ₹{cur_bal}\n\n"
-                f"Please top up your Wallet using an Amazon.in Gift Card:",
-                reply_markup=topup_markup,
-                parse_mode="HTML"
-            )
-            return
-
-        new_bal = int(updated_wallet["balance"])
-
-        # Increment VIP discounted batch counter immediately inside lock
-        if info["is_discounted"] and info["sub_id"]:
-            users_col.update_one(
-                {"_id": info["sub_id"], "cycle_id": info["cycle_id"]},
-                {"$inc": {"discounted_batches_used": 1}}
-            )
-            quota_incremented = True
-
-        ep_requests_col.insert_one({
-            "req_id": req_id,
-            "user_id": user.id,
-            "batch_id": b_id,
-            "series_name": b_data['series_name'],
-            "batch_name": b_data['batch_name'],
-            "price": price,
-            "tier_label": info["tier_label"],
-            "is_discounted": info["is_discounted"],
-            "sub_id": info["sub_id"],
-            "cycle_id": info["cycle_id"],
-            "payment_method": "wallet",
-            "status": "approved",
-            "created_at": now,
-            "processed_at": now
-        })
-
-    # Disable old pay buttons on the QR message so user doesn't accidentally double-tap
-    try:
-        bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
-    except:
-        pass
-
-    # Deliver all 3 episodes immediately; auto-refund if Telegram send fails
-    try:
-        bot.send_message(
-            user.id,
-            f"⚡ <b>Wallet Payment Successful!</b>\n\n"
-            f"📺 <b>Series:</b> {esc(b_data['series_name'])}\n"
-            f"📦 <b>Batch:</b> {esc(b_data['batch_name'])}\n"
-            f"💸 <b>Paid:</b> ₹{price} (from Wallet)\n"
-            f"💰 <b>Remaining Wallet Balance:</b> ₹{new_bal}\n\n"
-            f"🎬 Sending your 3 episodes below...",
-            parse_mode="HTML"
-        )
-
-        for idx, f in enumerate(b_data['files'], start=1):
-            cap = f.get('caption') or f"{b_data['series_name']} | {b_data['batch_name']} (File {idx}/3)"
-            if f['type'] == 'video':
-                bot.send_video(user.id, f['file_id'], caption=cap, protect_content=True)
-            else:
-                bot.send_document(user.id, f['file_id'], caption=cap, protect_content=True)
-
-        uname = f"@{user.username}" if user.username else "No Username"
-        bot.send_message(
-            ADMIN_ID,
-            f"⚡ <b>Auto Wallet Purchase Delivered!</b>\n\n"
-            f"👤 User: {esc(user.first_name)} ({esc(uname)})\n"
-            f"🆔 User ID: <code>{user.id}</code>\n"
-            f"📺 Series: {esc(b_data['series_name'])}\n"
-            f"📦 Batch: {esc(b_data['batch_name'])}\n"
-            f"💸 Deducted: ₹{price} | Remaining Wallet: ₹{new_bal}",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        # Rollback wallet & quota on delivery failure
-        with wallet_lock:
-            wallets_col.update_one(
-                {"user_id": user.id},
-                {"$inc": {"balance": price}, "$set": {"updated_at": datetime.now().timestamp()}}
-            )
-            if quota_incremented and info["sub_id"]:
-                users_col.update_one(
-                    {"_id": info["sub_id"], "cycle_id": info["cycle_id"]},
-                    {"$inc": {"discounted_batches_used": -1}}
-                )
-            ep_requests_col.update_one({"req_id": req_id}, {"$set": {"status": "failed"}})
-        bot.send_message(
-            call.message.chat.id,
-            "❌ Delivery failed due to a temporary Telegram error. Your Wallet balance has been automatically refunded. Please try again or contact Admin."
-        )
-        bot.send_message(ADMIN_ID, f"❌ Wallet auto-delivery failed for user {user.id} (auto-refunded ₹{price}): {e}")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('eppaid_'))
 def cb_ep_paid(call):
@@ -1465,7 +1304,6 @@ def cb_ep_approve(call):
     bot.answer_callback_query(call.id)
     parts = call.data.split('_')
 
-    # New format: epapp_<req_id>
     if len(parts) == 2:
         req_id = parts[1]
         req = ep_requests_col.find_one_and_update(
@@ -1480,7 +1318,6 @@ def cb_ep_approve(call):
         u_id = req["user_id"]
         b_id = req["batch_id"]
     else:
-        # Backward compatibility for old pending admin messages: epapp_<u_id>_<b_id>
         req = None
         u_id = int(parts[1])
         b_id = parts[2]
@@ -1509,7 +1346,6 @@ def cb_ep_approve(call):
             else:
                 bot.send_document(u_id, f['file_id'], caption=cap, protect_content=True)
 
-        # Increment user's discounted batch counter for this active VIP cycle
         if req and req.get("is_discounted") and req.get("sub_id"):
             users_col.update_one(
                 {"_id": req["sub_id"], "cycle_id": req.get("cycle_id")},
