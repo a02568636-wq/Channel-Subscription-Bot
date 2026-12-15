@@ -2,6 +2,7 @@ import re
 import os
 import uuid
 import html
+import hashlib
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, LabeledPrice
 from pymongo import MongoClient
@@ -40,14 +41,18 @@ ep_requests_col = db['ep_requests']
 vip_requests_col = db['vip_requests']
 user_states_col = db['user_states']
 stars_payments_col = db['stars_payments']
+banned_users_col = db['banned_users']
 
 admin_states = {}
 state_lock = Lock()
 stars_lock = Lock()
+proof_lock = Lock()
 
-# --- PLAN TIER CONFIG (Single place to edit UPI + Telegram Stars pricing & limits) ---
+# --- ANTI-SPAM & PLAN TIER CONFIG ---
 NON_VIP_BATCH_PRICE = 59
 NON_VIP_BATCH_STARS = 60
+MAX_PENDING_EP_REQUESTS_PER_USER = 2
+SUBMISSION_COOLDOWN_SECONDS = 45
 
 # Outside India (PK / BD / USA) Telegram Stars VIP Plans
 # Format: (plan_mins, stars_amount, label, is_best_value)
@@ -92,6 +97,105 @@ def format_quota_line(info):
     pending_note = f" ({info['pending']} pending)" if info["pending"] > 0 else ""
     return f"🎟 <b>Discounted Batches Left:</b> {info['remaining']}/{info['limit']}{pending_note}\n"
 
+# --- ANTI-SPAM, ANTI-FRAUD & BAN HELPERS ---
+
+def is_user_banned(user_id):
+    if int(user_id) == ADMIN_ID:
+        return False
+    return banned_users_col.find_one({"user_id": int(user_id)}) is not None
+
+def extract_utr(text):
+    if not text:
+        return None
+    # Strip URLs first so numbers inside links are ignored
+    cleaned = re.sub(r'https?://\S+', ' ', str(text))
+    # Direct standalone 12-digit UPI UTR / Transaction ID
+    matches = re.findall(r'(?<!\d)(\d{12})(?!\d)', cleaned)
+    if matches:
+        return matches[0]
+    # Handle 12-digit UTR typed with spaces or hyphens (e.g. "6349 8308 5614")
+    compact = re.sub(r'[\s\-]+', '', cleaned)
+    matches2 = re.findall(r'(?<!\d)(\d{12})(?!\d)', compact)
+    if matches2:
+        return matches2[0]
+    return None
+
+def get_media_fingerprint(file_id, file_unique_id):
+    sha256_hex = ""
+    try:
+        f_info = bot.get_file(file_id)
+        if f_info and f_info.file_path and (f_info.file_size or 0) <= 10 * 1024 * 1024:
+            raw_bytes = bot.download_file(f_info.file_path)
+            sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    except Exception:
+        pass
+    return (file_unique_id or ""), sha256_hex
+
+def find_duplicate_utr(utr):
+    if not utr:
+        return None
+    query = {"utr": utr, "status": {"$in": ["pending", "approved"]}}
+    doc = vip_requests_col.find_one(query)
+    if doc:
+        return ("VIP", doc)
+    doc = ep_requests_col.find_one(query)
+    if doc:
+        return ("Episode", doc)
+    return None
+
+def find_duplicate_media(user_id, file_unique_id, sha256_hex):
+    or_clauses = []
+    if file_unique_id:
+        or_clauses.append({"proof_unique_id": file_unique_id})
+    if sha256_hex:
+        or_clauses.append({"proof_sha256": sha256_hex})
+    if not or_clauses:
+        return None
+
+    # 1. Global block across ALL users if screenshot is already pending or approved
+    global_q = {"$or": or_clauses, "status": {"$in": ["pending", "approved"]}}
+    doc = vip_requests_col.find_one(global_q)
+    if doc:
+        return ("global", "VIP", doc)
+    doc = ep_requests_col.find_one(global_q)
+    if doc:
+        return ("global", "Episode", doc)
+
+    # 2. Per-user block if user resends the exact same rejected screenshot
+    rej_q = {"$or": or_clauses, "user_id": int(user_id), "status": "rejected"}
+    doc = vip_requests_col.find_one(rej_q)
+    if doc:
+        return ("rejected", "VIP", doc)
+    doc = ep_requests_col.find_one(rej_q)
+    if doc:
+        return ("rejected", "Episode", doc)
+
+    return None
+
+def check_submission_cooldown(user_id):
+    now = datetime.now().timestamp()
+    cutoff = now - SUBMISSION_COOLDOWN_SECONDS
+    recent_vip = vip_requests_col.find_one({"user_id": int(user_id), "created_at": {"$gt": cutoff}})
+    recent_ep = ep_requests_col.find_one({"user_id": int(user_id), "created_at": {"$gt": cutoff}})
+    latest = None
+    for r in (recent_vip, recent_ep):
+        if r and (latest is None or r["created_at"] > latest):
+            latest = r["created_at"]
+    if latest is not None:
+        wait_sec = max(1, int(SUBMISSION_COOLDOWN_SECONDS - (now - latest)))
+        return wait_sec
+    return 0
+
+def get_user_history_summary(user_id):
+    uid = int(user_id)
+    app_vip = vip_requests_col.count_documents({"user_id": uid, "status": "approved"})
+    app_ep = ep_requests_col.count_documents({"user_id": uid, "status": "approved"})
+    rej_total = (
+        vip_requests_col.count_documents({"user_id": uid, "status": "rejected"})
+        + ep_requests_col.count_documents({"user_id": uid, "status": "rejected"})
+    )
+    return f"📊 <b>User History:</b> {app_vip} VIP, {app_ep} Ep Approved | {rej_total} Rejected\n"
+
 def update_admin_msg(call, new_text):
     try:
         if call.message.content_type in ('photo', 'document', 'video'):
@@ -121,7 +225,7 @@ def set_user_pay_state(user_id, data):
     doc = dict(data)
     doc["user_id"] = int(user_id)
     doc["updated_at"] = datetime.now().timestamp()
-    user_states_col.update_one({"user_id": int(user_id)}, {"$set": doc}, upsert=True)
+    user_states_col.replace_one({"user_id": int(user_id)}, doc, upsert=True)
 
 def get_user_pay_state(user_id):
     return user_states_col.find_one({"user_id": int(user_id)})
@@ -393,40 +497,67 @@ def send_stars_plans(chat_id, ch_id=None, edit_msg_id=None):
     else:
         bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
 
-def submit_vip_proof(user, chat_id, state, proof_type, proof_file_id, proof_text):
-    ch_id = int(state["ch_id"])
-    mins = int(state["mins"])
-    ch_data = channels_col.find_one({"channel_id": ch_id})
-    if not ch_data:
-        clear_user_pay_state(user.id)
-        bot.send_message(chat_id, "❌ Channel not found. Please start again using /start.")
-        return
+# --- FINAL PROOF SUBMISSION (WITH STRICT ANTI-SPAM & DUPLICATE BLOCKER) ---
 
-    price = ch_data['plans'].get(str(mins), state.get("price", ""))
-    label = format_duration(mins)
-    uname = f"@{user.username}" if user.username else "No Username"
-    now = datetime.now().timestamp()
-    safe_proof_text = (proof_text or "").strip()[:300]
+def finalize_vip_proof(user, chat_id, state, utr, proof_type, proof_file_id, proof_unique_id, proof_sha256, proof_text):
+    with proof_lock:
+        ch_id = int(state["ch_id"])
+        mins = int(state["mins"])
+        ch_data = channels_col.find_one({"channel_id": ch_id})
+        if not ch_data:
+            clear_user_pay_state(user.id)
+            bot.send_message(chat_id, "❌ Channel not found. Please start again using /start.")
+            return
 
-    # If user already has a pending VIP request for same plan, update its proof & resend to Admin
-    existing = vip_requests_col.find_one({
-        "user_id": user.id,
-        "channel_id": ch_id,
-        "mins": mins,
-        "status": "pending"
-    })
-    if existing:
-        req_id = existing["req_id"]
-        vip_requests_col.update_one(
-            {"req_id": req_id},
-            {"$set": {
-                "proof_type": proof_type,
-                "proof_file_id": proof_file_id,
-                "proof_text": safe_proof_text,
-                "updated_at": now
-            }}
-        )
-    else:
+        # 1. Strict anti-spam: only 1 pending VIP request allowed per user
+        existing_vip = vip_requests_col.find_one({"user_id": user.id, "status": "pending"})
+        if existing_vip:
+            clear_user_pay_state(user.id)
+            bot.send_message(
+                chat_id,
+                f"⏳ <b>Aapka VIP request pehle se pending hai!</b>\n\n"
+                f"📦 Plan: {esc(existing_vip.get('label'))} VIP (₹{esc(existing_vip.get('price'))})\n"
+                f"🧾 UTR: <code>{esc(existing_vip.get('utr') or 'Submitted')}</code>\n\n"
+                f"Please Admin ke approve karne ka wait karein — baar-baar screenshot ya request mat bhejein!",
+                parse_mode="HTML"
+            )
+            return
+
+        # 2. Duplicate UTR check (global across ALL users, VIP + Episodes)
+        dup_utr = find_duplicate_utr(utr)
+        if dup_utr:
+            clear_user_pay_state(user.id)
+            bot.send_message(
+                chat_id,
+                f"🚫 <b>Duplicate UTR Detected!</b>\n\n"
+                f"UTR Number <code>{esc(utr)}</code> pehle hi ek order me use / submit ho chuka hai.\n"
+                f"Ek payment se sirf ek hi plan ya batch approve hota hai. Agar aapne naya payment kiya hai, toh us naye payment ka 12-digit UTR bhejein.",
+                parse_mode="HTML"
+            )
+            return
+
+        # 3. Duplicate Screenshot check (global for pending/approved, per-user for rejected)
+        dup_media = find_duplicate_media(user.id, proof_unique_id, proof_sha256)
+        if dup_media:
+            clear_user_pay_state(user.id)
+            if dup_media[0] == "rejected":
+                bot.send_message(chat_id, "🚫 Yeh screenshot pehle reject ho chuka hai. Please naya aur clear payment screenshot bhejein.")
+            else:
+                bot.send_message(chat_id, "🚫 <b>Duplicate Screenshot!</b> Yeh payment screenshot pehle hi submit / use ho chuka hai. Same screenshot dobara use nahi kar sakte.", parse_mode="HTML")
+            return
+
+        # 4. Cooldown check
+        wait_sec = check_submission_cooldown(user.id)
+        if wait_sec > 0:
+            bot.send_message(chat_id, f"⏳ Please wait {wait_sec} seconds before submitting another payment request.")
+            return
+
+        price = ch_data['plans'].get(str(mins), state.get("price", ""))
+        label = format_duration(mins)
+        uname = f"@{user.username}" if user.username else "No Username"
+        now = datetime.now().timestamp()
+        safe_proof_text = (proof_text or "").strip()[:300]
+
         req_id = uuid.uuid4().hex[:10]
         vip_requests_col.insert_one({
             "req_id": req_id,
@@ -438,19 +569,24 @@ def submit_vip_proof(user, chat_id, state, proof_type, proof_file_id, proof_text
             "mins": mins,
             "label": label,
             "price": price,
+            "utr": utr,
             "proof_type": proof_type,
             "proof_file_id": proof_file_id,
+            "proof_unique_id": proof_unique_id or "",
+            "proof_sha256": proof_sha256 or "",
             "proof_text": safe_proof_text,
             "status": "pending",
             "created_at": now
         })
+        clear_user_pay_state(user.id)
 
-    clear_user_pay_state(user.id)
-
-    proof_note = f"🧾 <b>UTR / Note:</b> {esc(safe_proof_text)}\n" if safe_proof_text else ""
+    history_line = get_user_history_summary(user.id)
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton("✅ Approve VIP", callback_data=f"vapp_{req_id}"))
-    markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"vrej_{req_id}"))
+    markup.add(
+        InlineKeyboardButton("❌ Reject", callback_data=f"vrej_{req_id}"),
+        InlineKeyboardButton("🚫 Reject & Ban", callback_data=f"vban_{req_id}")
+    )
 
     admin_text = (
         f"🔔 <b>VIP Payment Verification!</b>\n\n"
@@ -459,121 +595,141 @@ def submit_vip_proof(user, chat_id, state, proof_type, proof_file_id, proof_text
         f"📢 Channel: {esc(ch_data['name'])}\n"
         f"📦 Plan: <b>{esc(label)} VIP</b>\n"
         f"💰 Price: <b>₹{esc(price)}</b>\n"
-        f"{proof_note}\n"
-        f"Verify karke Approve ya Reject dabao:"
+        f"🧾 <b>UTR:</b> <code>{esc(utr)}</code> (Tap to copy)\n"
+        f"{history_line}\n"
+        f"Bank app me UTR verify karke Approve ya Reject dabao:"
     )
     send_admin_verification(admin_text, markup, proof_type=proof_type, proof_file_id=proof_file_id)
 
     bot.send_message(
         chat_id,
-        f"✅ <b>Payment Proof Received!</b>\n\n"
+        f"✅ <b>Payment Proof &amp; UTR Submitted!</b>\n\n"
         f"📦 <b>Plan:</b> {esc(label)} VIP (₹{esc(price)})\n"
-        f"⏳ Admin aapka payment check karke <b>yahin bot me</b> aapka VIP channel invite link bhej denge (usually within a few minutes to 12 hours).\n\n"
-        f"⚠️ <i>Dobara payment mat karna — aapka request safely submit ho gaya hai!</i>",
+        f"🧾 <b>UTR:</b> <code>{esc(utr)}</code>\n\n"
+        f"⏳ Admin aapka UTR verify karke <b>yahin bot me</b> VIP invite link bhej denge (usually within a few minutes to 12 hours).\n"
+        f"⚠️ <i>Please wait karein — dobara payment ya screenshot mat bhejna!</i>",
         parse_mode="HTML"
     )
 
-def submit_ep_proof(user, chat_id, state, proof_type, proof_file_id, proof_text):
-    b_id = state["batch_id"]
-    quoted_price = state.get("quoted_price")
-    b_data = batches_col.find_one({"batch_id": b_id})
-    if not b_data:
+def finalize_ep_proof(user, chat_id, state, utr, proof_type, proof_file_id, proof_unique_id, proof_sha256, proof_text):
+    with proof_lock:
+        b_id = state["batch_id"]
+        quoted_price = state.get("quoted_price")
+        b_data = batches_col.find_one({"batch_id": b_id})
+        if not b_data:
+            clear_user_pay_state(user.id)
+            bot.send_message(chat_id, "❌ This episode batch is no longer available.")
+            return
+
+        # 1. Strict anti-spam: block duplicate pending request for same batch
+        existing_pending = ep_requests_col.find_one({
+            "user_id": user.id,
+            "batch_id": b_id,
+            "status": "pending"
+        })
+        if existing_pending:
+            clear_user_pay_state(user.id)
+            bot.send_message(
+                chat_id,
+                f"⏳ <b>Is episode batch ka request pehle se pending hai!</b>\n\n"
+                f"📺 Series: {esc(b_data['series_name'])}\n"
+                f"📦 Batch: {esc(b_data['batch_name'])}\n"
+                f"🧾 UTR: <code>{esc(existing_pending.get('utr') or 'Submitted')}</code>\n\n"
+                f"Please Admin ke approve karne ka wait karein — baar-baar screenshot mat bhejein!",
+                parse_mode="HTML"
+            )
+            return
+
+        # 2. Global pending cap per user so nobody spams 10 batches at once
+        total_pending_ep = ep_requests_col.count_documents({"user_id": user.id, "status": "pending"})
+        if total_pending_ep >= MAX_PENDING_EP_REQUESTS_PER_USER:
+            clear_user_pay_state(user.id)
+            bot.send_message(
+                chat_id,
+                f"⏳ Aapke pehle se <b>{total_pending_ep} episode requests pending</b> hain. "
+                f"Pehle unke approve hone ka wait karein, uske baad naya batch buy karein.",
+                parse_mode="HTML"
+            )
+            return
+
+        # 3. Duplicate UTR check (global across ALL users, VIP + Episodes)
+        dup_utr = find_duplicate_utr(utr)
+        if dup_utr:
+            clear_user_pay_state(user.id)
+            bot.send_message(
+                chat_id,
+                f"🚫 <b>Duplicate UTR Detected!</b>\n\n"
+                f"UTR Number <code>{esc(utr)}</code> pehle hi ek order me use / submit ho chuka hai.\n"
+                f"Ek payment se sirf ek hi batch ya VIP plan milta hai. Naye batch ke liye naye payment ka 12-digit UTR bhejein.",
+                parse_mode="HTML"
+            )
+            return
+
+        # 4. Duplicate Screenshot check
+        dup_media = find_duplicate_media(user.id, proof_unique_id, proof_sha256)
+        if dup_media:
+            clear_user_pay_state(user.id)
+            if dup_media[0] == "rejected":
+                bot.send_message(chat_id, "🚫 Yeh screenshot pehle reject ho chuka hai. Please naya aur clear payment screenshot bhejein.")
+            else:
+                bot.send_message(chat_id, "🚫 <b>Duplicate Screenshot!</b> Yeh payment screenshot pehle hi submit / use ho chuka hai. Same screenshot dusre batch me use nahi kar sakte.", parse_mode="HTML")
+            return
+
+        # 5. Cooldown check
+        wait_sec = check_submission_cooldown(user.id)
+        if wait_sec > 0:
+            bot.send_message(chat_id, f"⏳ Please wait {wait_sec} seconds before submitting another payment request.")
+            return
+
+        info = get_user_batch_info(user.id)
+        if quoted_price is not None and int(quoted_price) != int(info["price"]):
+            clear_user_pay_state(user.id)
+            warn_markup = InlineKeyboardMarkup()
+            if info["channel_id"]:
+                warn_markup.add(InlineKeyboardButton("⬆️ Upgrade VIP Plan", callback_data=f"vip_menu_{info['channel_id']}"))
+            warn_markup.add(InlineKeyboardButton("🎬 Back to Extra Episodes", callback_data="ep_menu"))
+            bot.send_message(
+                chat_id,
+                f"⚠️ <b>Price Updated!</b>\n\n"
+                f"Your discounted batch quota is now full (or your VIP status changed). "
+                f"Current price for this batch is <b>₹{info['price']}</b>.\n\n"
+                f"Please select the batch again to check the updated price.",
+                reply_markup=warn_markup,
+                parse_mode="HTML"
+            )
+            return
+
+        now = datetime.now().timestamp()
+        uname = f"@{user.username}" if user.username else "No Username"
+        safe_proof_text = (proof_text or "").strip()[:300]
+        ep_count = len(b_data.get("files", []))
+        ep_label = format_ep_count(ep_count)
+        req_id = uuid.uuid4().hex[:10]
+
+        ep_requests_col.insert_one({
+            "req_id": req_id,
+            "user_id": user.id,
+            "user_name": user.first_name,
+            "username": uname,
+            "batch_id": b_id,
+            "series_name": b_data['series_name'],
+            "batch_name": b_data['batch_name'],
+            "price": info["price"],
+            "tier_label": info["tier_label"],
+            "is_discounted": info["is_discounted"],
+            "sub_id": info["sub_id"],
+            "cycle_id": info["cycle_id"],
+            "payment_method": "upi",
+            "utr": utr,
+            "proof_type": proof_type,
+            "proof_file_id": proof_file_id,
+            "proof_unique_id": proof_unique_id or "",
+            "proof_sha256": proof_sha256 or "",
+            "proof_text": safe_proof_text,
+            "status": "pending",
+            "created_at": now
+        })
         clear_user_pay_state(user.id)
-        bot.send_message(chat_id, "❌ This episode batch is no longer available.")
-        return
-
-    now = datetime.now().timestamp()
-    uname = f"@{user.username}" if user.username else "No Username"
-    safe_proof_text = (proof_text or "").strip()[:300]
-    ep_count = len(b_data.get("files", []))
-    ep_label = format_ep_count(ep_count)
-
-    existing_pending = ep_requests_col.find_one({
-        "user_id": user.id,
-        "batch_id": b_id,
-        "status": "pending"
-    })
-    if existing_pending:
-        req_id = existing_pending["req_id"]
-        ep_requests_col.update_one(
-            {"req_id": req_id},
-            {"$set": {
-                "proof_type": proof_type,
-                "proof_file_id": proof_file_id,
-                "proof_text": safe_proof_text,
-                "updated_at": now
-            }}
-        )
-        clear_user_pay_state(user.id)
-
-        proof_note = f"🧾 <b>UTR / Note:</b> {esc(safe_proof_text)}\n" if safe_proof_text else ""
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton(f"✅ Approve & Send {ep_label}", callback_data=f"epapp_{req_id}"))
-        markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"eprej_{req_id}"))
-
-        admin_text = (
-            f"🎬 <b>Updated Proof — Episode Payment Verification!</b>\n\n"
-            f"👤 User: {esc(user.first_name)} ({esc(uname)})\n"
-            f"🆔 User ID: <code>{user.id}</code>\n"
-            f"📺 Series: {esc(b_data['series_name'])}\n"
-            f"📦 Batch: {esc(b_data['batch_name'])} ({ep_label})\n"
-            f"🏷 Tier: {esc(existing_pending.get('tier_label'))}\n"
-            f"💰 Price: <b>₹{existing_pending.get('price')}</b>\n"
-            f"{proof_note}\n"
-            f"Verify karke Approve ya Reject dabao:"
-        )
-        send_admin_verification(admin_text, markup, proof_type=proof_type, proof_file_id=proof_file_id)
-
-        bot.send_message(
-            chat_id,
-            f"✅ <b>Payment Proof Updated &amp; Sent!</b>\n\n"
-            f"📺 <b>Series:</b> {esc(b_data['series_name'])}\n"
-            f"📦 <b>Batch:</b> {esc(b_data['batch_name'])} ({ep_label})\n"
-            f"⏳ Admin verify karte hi aapke episodes <b>yahin bot me</b> bhej diye jayenge.",
-            parse_mode="HTML"
-        )
-        return
-
-    info = get_user_batch_info(user.id)
-    if quoted_price is not None and int(quoted_price) != int(info["price"]):
-        clear_user_pay_state(user.id)
-        warn_markup = InlineKeyboardMarkup()
-        if info["channel_id"]:
-            warn_markup.add(InlineKeyboardButton("⬆️ Upgrade VIP Plan", callback_data=f"vip_menu_{info['channel_id']}"))
-        warn_markup.add(InlineKeyboardButton("🎬 Back to Extra Episodes", callback_data="ep_menu"))
-        bot.send_message(
-            chat_id,
-            f"⚠️ <b>Price Updated!</b>\n\n"
-            f"Your discounted batch quota is now full (or your VIP status changed). "
-            f"Current price for this batch is <b>₹{info['price']}</b>.\n\n"
-            f"Please select the batch again to check the updated price.",
-            reply_markup=warn_markup,
-            parse_mode="HTML"
-        )
-        return
-
-    req_id = uuid.uuid4().hex[:10]
-    ep_requests_col.insert_one({
-        "req_id": req_id,
-        "user_id": user.id,
-        "user_name": user.first_name,
-        "username": uname,
-        "batch_id": b_id,
-        "series_name": b_data['series_name'],
-        "batch_name": b_data['batch_name'],
-        "price": info["price"],
-        "tier_label": info["tier_label"],
-        "is_discounted": info["is_discounted"],
-        "sub_id": info["sub_id"],
-        "cycle_id": info["cycle_id"],
-        "payment_method": "upi",
-        "proof_type": proof_type,
-        "proof_file_id": proof_file_id,
-        "proof_text": safe_proof_text,
-        "status": "pending",
-        "created_at": now
-    })
-    clear_user_pay_state(user.id)
 
     if info["is_discounted"]:
         if info["limit"] is None:
@@ -586,10 +742,13 @@ def submit_ep_proof(user, chat_id, state, proof_type, proof_file_id, proof_text)
     else:
         admin_quota_line = ""
 
-    proof_note = f"🧾 <b>UTR / Note:</b> {esc(safe_proof_text)}\n" if safe_proof_text else ""
+    history_line = get_user_history_summary(user.id)
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton(f"✅ Approve & Send {ep_label}", callback_data=f"epapp_{req_id}"))
-    markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"eprej_{req_id}"))
+    markup.add(
+        InlineKeyboardButton("❌ Reject", callback_data=f"eprej_{req_id}"),
+        InlineKeyboardButton("🚫 Reject & Ban", callback_data=f"epban_{req_id}")
+    )
 
     admin_text = (
         f"🎬 <b>Episode Batch Payment Verification!</b>\n\n"
@@ -600,18 +759,20 @@ def submit_ep_proof(user, chat_id, state, proof_type, proof_file_id, proof_text)
         f"🏷 Tier: {esc(info['tier_label'])}\n"
         f"{admin_quota_line}"
         f"💰 Price: <b>₹{info['price']}</b>\n"
-        f"{proof_note}\n"
-        f"Verify karke Approve ya Reject dabao:"
+        f"🧾 <b>UTR:</b> <code>{esc(utr)}</code> (Tap to copy)\n"
+        f"{history_line}\n"
+        f"Bank app me UTR verify karke Approve ya Reject dabao:"
     )
     send_admin_verification(admin_text, markup, proof_type=proof_type, proof_file_id=proof_file_id)
 
     bot.send_message(
         chat_id,
-        f"✅ <b>Payment Proof Received!</b>\n\n"
+        f"✅ <b>Payment Proof &amp; UTR Submitted!</b>\n\n"
         f"📺 <b>Series:</b> {esc(b_data['series_name'])}\n"
         f"📦 <b>Batch:</b> {esc(b_data['batch_name'])} ({ep_label})\n"
-        f"⏳ Admin verify karte hi aapke {ep_label.lower()} <b>yahin bot me</b> bhej diye jayenge (usually within a few minutes to 12 hours).\n\n"
-        f"⚠️ <i>Dobara payment mat karna — aapka request safely submit ho gaya hai!</i>",
+        f"🧾 <b>UTR:</b> <code>{esc(utr)}</code>\n\n"
+        f"⏳ Admin aapka UTR verify karke <b>yahin bot me</b> {ep_label.lower()} bhej denge (usually within a few minutes to 12 hours).\n"
+        f"⚠️ <i>Please wait karein — dobara payment ya screenshot mat bhejna!</i>",
         parse_mode="HTML"
     )
 
@@ -620,8 +781,11 @@ def submit_ep_proof(user, chat_id, state, proof_type, proof_file_id, proof_text)
 @bot.message_handler(commands=['start'])
 def start_handler(message):
     user_id = message.from_user.id
-    text = message.text.split()
+    if is_user_banned(user_id):
+        bot.send_message(message.chat.id, "🚫 You have been restricted from using this bot due to spam or fake payment proof.")
+        return
 
+    text = message.text.split()
     if user_id != ADMIN_ID:
         clear_user_pay_state(user_id)
 
@@ -637,10 +801,12 @@ def start_handler(message):
         bot.send_message(
             message.chat.id,
             "✅ <b>Admin Panel Active!</b>\n\n"
-            "<b>Pending Payments &amp; Manual Actions:</b>\n"
+            "<b>Pending Payments &amp; Anti-Fraud:</b>\n"
             "/pending - View ALL Pending VIP &amp; Episode Requests\n"
+            "/checkutr &lt;12-digit UTR&gt; - Check If UTR Was Already Used\n"
             "/givevip &lt;user_id&gt; &lt;days&gt; - Manually Send VIP Link\n"
-            "/msg &lt;user_id&gt; &lt;text&gt; - Message Any User via Bot\n\n"
+            "/msg &lt;user_id&gt; &lt;text&gt; - Message Any User via Bot\n"
+            "/ban &lt;user_id&gt; | /unban &lt;user_id&gt; - Block/Unblock Spammers\n\n"
             "<b>VIP Channel:</b>\n"
             "/add - Add/Edit Channel &amp; Prices\n"
             "/channels - Manage Existing Channels\n\n"
@@ -680,7 +846,7 @@ def paysupport_handler(message):
         "🛟 <b>Payment Support</b>\n\n"
         "If you faced any issue with a <b>Telegram Stars</b> or <b>UPI</b> payment (such as missing link or episodes), "
         "please tap the button below and share your <b>User ID</b> (<code>" + str(message.from_user.id) + "</code>) with Admin.\n\n"
-        "💡 <i>Tip: For UPI payments, you can send your payment screenshot or 12-digit UTR number directly inside this bot after selecting your plan — no DM needed!</i>",
+        "💡 <i>Tip: For UPI payments, send your screenshot &amp; 12-digit UTR number directly inside this bot — no DM needed!</i>",
         reply_markup=markup,
         parse_mode="HTML"
     )
@@ -695,11 +861,75 @@ def terms_handler(message):
         "📜 <b>Terms of Service</b>\n\n"
         "• VIP subscriptions grant time-limited access to our private Telegram channel.\n"
         "• Extra &amp; Bonus Episode Batches are digital content delivered directly inside this bot.\n"
-        "• Telegram Stars payments are delivered automatically right after payment confirmation.\n"
-        "• If a technical error prevents delivery, contact Admin via /paysupport for resolution or Stars refund.",
+        "• Each UPI UTR / screenshot is valid for one order only. Reusing screenshots or spamming fake proofs may result in a permanent ban.\n"
+        "• Telegram Stars payments are delivered automatically right after payment confirmation.",
         reply_markup=markup,
         parse_mode="HTML"
     )
+
+@bot.message_handler(commands=['ban'], func=lambda m: m.from_user.id == ADMIN_ID)
+def admin_ban_user(message):
+    parts = message.text.split()
+    if len(parts) != 2:
+        bot.send_message(ADMIN_ID, "Usage: <code>/ban USER_ID</code>", parse_mode="HTML")
+        return
+    try:
+        u_id = int(parts[1])
+    except ValueError:
+        bot.send_message(ADMIN_ID, "❌ Invalid User ID.")
+        return
+    if u_id == ADMIN_ID:
+        return
+    banned_users_col.update_one(
+        {"user_id": u_id},
+        {"$set": {"user_id": u_id, "banned_at": datetime.now().timestamp()}},
+        upsert=True
+    )
+    clear_user_pay_state(u_id)
+    bot.send_message(ADMIN_ID, f"🚫 User <code>{u_id}</code> banned from using the bot.", parse_mode="HTML")
+
+@bot.message_handler(commands=['unban'], func=lambda m: m.from_user.id == ADMIN_ID)
+def admin_unban_user(message):
+    parts = message.text.split()
+    if len(parts) != 2:
+        bot.send_message(ADMIN_ID, "Usage: <code>/unban USER_ID</code>", parse_mode="HTML")
+        return
+    try:
+        u_id = int(parts[1])
+    except ValueError:
+        bot.send_message(ADMIN_ID, "❌ Invalid User ID.")
+        return
+    res = banned_users_col.delete_one({"user_id": u_id})
+    if res.deleted_count > 0:
+        bot.send_message(ADMIN_ID, f"✅ User <code>{u_id}</code> unbanned.", parse_mode="HTML")
+    else:
+        bot.send_message(ADMIN_ID, f"ℹ️ User <code>{u_id}</code> banned list me nahi tha.", parse_mode="HTML")
+
+@bot.message_handler(commands=['checkutr'], func=lambda m: m.from_user.id == ADMIN_ID)
+def admin_check_utr(message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) != 2:
+        bot.send_message(ADMIN_ID, "Usage: <code>/checkutr 634983085614</code>", parse_mode="HTML")
+        return
+    utr = extract_utr(parts[1])
+    if not utr:
+        bot.send_message(ADMIN_ID, "❌ Valid 12-digit UTR number daalo.")
+        return
+
+    vip_hits = list(vip_requests_col.find({"utr": utr}))
+    ep_hits = list(ep_requests_col.find({"utr": utr}))
+    if not vip_hits and not ep_hits:
+        bot.send_message(ADMIN_ID, f"✅ UTR <code>{utr}</code> abhi tak bot me kabhi use nahi hua hai.", parse_mode="HTML")
+        return
+
+    lines = [f"🔍 <b>UTR Lookup: <code>{utr}</code></b>\n"]
+    for h in vip_hits:
+        dt = datetime.fromtimestamp(h.get("created_at", 0)).strftime("%d-%b %I:%M %p") if h.get("created_at") else "N/A"
+        lines.append(f"• [VIP | {h.get('status')}] User <code>{h.get('user_id')}</code> ({esc(h.get('user_name'))}) | {esc(h.get('label'))} ₹{esc(h.get('price'))} | {dt}")
+    for h in ep_hits:
+        dt = datetime.fromtimestamp(h.get("created_at", 0)).strftime("%d-%b %I:%M %p") if h.get("created_at") else "N/A"
+        lines.append(f"• [EP | {h.get('status')}] User <code>{h.get('user_id')}</code> ({esc(h.get('user_name'))}) | {esc(h.get('series_name'))} - {esc(h.get('batch_name'))} ₹{esc(h.get('price'))} | {dt}")
+    bot.send_message(ADMIN_ID, "\n".join(lines), parse_mode="HTML")
 
 @bot.message_handler(commands=['givevip'], func=lambda m: m.from_user.id == ADMIN_ID)
 def admin_give_vip(message):
@@ -788,11 +1018,15 @@ def admin_list_pending(message):
         dt = datetime.fromtimestamp(req.get("created_at", 0)).strftime("%d-%b %I:%M %p") if req.get("created_at") else "N/A"
         user_display = req.get("user_name") or "User"
         uname_str = f" ({req['username']})" if req.get("username") else ""
-        proof_note = f"🧾 <b>UTR / Note:</b> {esc(req.get('proof_text'))}\n" if req.get("proof_text") else ""
+        utr_line = f"🧾 <b>UTR:</b> <code>{esc(req.get('utr'))}</code>\n" if req.get("utr") else ""
+        proof_note = f"📝 <b>Note:</b> {esc(req.get('proof_text'))}\n" if (not req.get("utr") and req.get("proof_text")) else ""
 
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("✅ Approve VIP", callback_data=f"vapp_{req_id}"))
-        markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"vrej_{req_id}"))
+        markup.add(
+            InlineKeyboardButton("❌ Reject", callback_data=f"vrej_{req_id}"),
+            InlineKeyboardButton("🚫 Reject & Ban", callback_data=f"vban_{req_id}")
+        )
 
         text = (
             f"⏳ <b>Pending VIP Request</b>\n\n"
@@ -801,7 +1035,7 @@ def admin_list_pending(message):
             f"📢 Channel: {esc(req.get('channel_name'))}\n"
             f"📦 Plan: <b>{esc(req.get('label'))} VIP</b>\n"
             f"💰 Price: <b>₹{esc(req.get('price'))}</b>\n"
-            f"{proof_note}"
+            f"{utr_line}{proof_note}"
             f"🕒 Time: {dt}"
         )
         send_admin_verification(text, markup, proof_type=req.get("proof_type"), proof_file_id=req.get("proof_file_id"))
@@ -815,11 +1049,15 @@ def admin_list_pending(message):
         dt = datetime.fromtimestamp(req.get("created_at", 0)).strftime("%d-%b %I:%M %p") if req.get("created_at") else "N/A"
         user_display = req.get("user_name") or "User"
         uname_str = f" ({req['username']})" if req.get("username") else ""
-        proof_note = f"🧾 <b>UTR / Note:</b> {esc(req.get('proof_text'))}\n" if req.get("proof_text") else ""
+        utr_line = f"🧾 <b>UTR:</b> <code>{esc(req.get('utr'))}</code>\n" if req.get("utr") else ""
+        proof_note = f"📝 <b>Note:</b> {esc(req.get('proof_text'))}\n" if (not req.get("utr") and req.get("proof_text")) else ""
 
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton(f"✅ Approve & Send {ep_label}", callback_data=f"epapp_{req_id}"))
-        markup.add(InlineKeyboardButton("❌ Reject", callback_data=f"eprej_{req_id}"))
+        markup.add(
+            InlineKeyboardButton("❌ Reject", callback_data=f"eprej_{req_id}"),
+            InlineKeyboardButton("🚫 Reject & Ban", callback_data=f"epban_{req_id}")
+        )
 
         text = (
             f"⏳ <b>Pending Episode Request</b>\n\n"
@@ -829,7 +1067,7 @@ def admin_list_pending(message):
             f"📦 Batch: {esc(req.get('batch_name'))} ({ep_label})\n"
             f"🏷 Tier: {esc(req.get('tier_label'))}\n"
             f"💰 Price: <b>₹{req.get('price')}</b>\n"
-            f"{proof_note}"
+            f"{utr_line}{proof_note}"
             f"🕒 Time: {dt}"
         )
         send_admin_verification(text, markup, proof_type=req.get("proof_type"), proof_file_id=req.get("proof_file_id"))
@@ -911,6 +1149,8 @@ def cb_cancel_pay(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith('vip_menu_'))
 def cb_vip_menu(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        return
     ch_id = int(call.data.split('_')[2])
     send_vip_plans(call.message.chat.id, ch_id)
 
@@ -919,12 +1159,16 @@ def cb_vip_menu(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith('stars_menu_'))
 def cb_stars_menu(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        return
     ch_id = int(call.data.split('_')[2])
     send_stars_plans(call.message.chat.id, ch_id)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('stars_vip_'))
 def cb_stars_vip_invoice(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        return
     _, _, ch_id, mins, stars_amt = call.data.split('_')
     ch_id, mins, stars_amt = int(ch_id), int(mins), int(stars_amt)
 
@@ -959,6 +1203,8 @@ def cb_stars_vip_invoice(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith('stars_ep_'))
 def cb_stars_ep_invoice(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        return
     b_id = call.data.split('_')[2]
     b_data = batches_col.find_one({"batch_id": b_id})
     if not b_data:
@@ -1308,11 +1554,27 @@ def manage_ch(call):
         parse_mode="HTML"
     )
 
-# --- USER: VIP PAYMENT FLOW (INDIA UPI — DIRECT IN-BOT SCREENSHOT / UTR) ---
+# --- USER: VIP PAYMENT FLOW (INDIA UPI — 2-STEP SCREENSHOT + MANDATORY 12-DIGIT UTR) ---
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('select_'))
 def user_pays(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        bot.send_message(call.message.chat.id, "🚫 You are restricted from using this bot.")
+        return
+
+    existing_vip = vip_requests_col.find_one({"user_id": call.from_user.id, "status": "pending"})
+    if existing_vip:
+        bot.send_message(
+            call.message.chat.id,
+            f"⏳ <b>Aapka VIP payment request pehle se pending hai!</b>\n\n"
+            f"📦 Plan: {esc(existing_vip.get('label'))} VIP (₹{esc(existing_vip.get('price'))})\n"
+            f"🧾 UTR: <code>{esc(existing_vip.get('utr') or 'Submitted')}</code>\n\n"
+            f"Please Admin ke approve karne ka wait karein — dobara pay mat karna!",
+            parse_mode="HTML"
+        )
+        return
+
     _, ch_id, mins = call.data.split('_')
     ch_data = channels_col.find_one({"channel_id": int(ch_id)})
     if not ch_data:
@@ -1330,10 +1592,9 @@ def user_pays(call):
     else:
         batch_perk = f"₹{NON_VIP_BATCH_PRICE}/batch"
 
-    # Save last selected order so even if user directly sends screenshot without tapping button, bot captures it!
     set_user_pay_state(call.from_user.id, {
         "kind": "vip",
-        "awaiting_proof": False,
+        "step": "viewed_qr",
         "ch_id": int(ch_id),
         "mins": int(mins),
         "price": price,
@@ -1344,7 +1605,7 @@ def user_pays(call):
     qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=upi://pay?pa={UPI_ID}%26am={price}%26cu=INR"
 
     markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("✅ I Have Paid (Send Screenshot / UTR Here)", callback_data=f"paid_{ch_id}_{mins}"))
+    markup.add(InlineKeyboardButton("✅ I Have Paid (Send Screenshot & UTR)", callback_data=f"paid_{ch_id}_{mins}"))
     markup.add(InlineKeyboardButton("⭐ Outside India? Pay with Telegram Stars", callback_data=f"stars_menu_{ch_id}"))
     markup.add(InlineKeyboardButton("📞 Need Help? Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
 
@@ -1354,9 +1615,9 @@ def user_pays(call):
         f"🎟 <b>Extra Batch Perk:</b> {esc(batch_perk)}\n"
         f"📲 <b>UPI ID:</b> <code>{esc(UPI_ID)}</code>\n\n"
         f"📌 <b>Easy Payment Steps (No DM Needed!):</b>\n"
-        f"1️⃣ Scan the QR code or pay ₹{esc(price)} on the UPI ID above.\n"
-        f"2️⃣ Tap <b>'✅ I Have Paid'</b> below aur apna <b>Payment Screenshot</b> (ya 12-digit <b>UTR Number</b>) seedha <b>yahin isi bot me</b> bhej do!\n"
-        f"3️⃣ Admin verify karte hi aapka VIP link <b>yahin bot me</b> aa jayega."
+        f"1️⃣ Scan QR or pay ₹{esc(price)} on the UPI ID above.\n"
+        f"2️⃣ Tap <b>'✅ I Have Paid'</b> below.\n"
+        f"3️⃣ Send your <b>Payment Screenshot</b> &amp; <b>12-digit UTR Number</b> right here in this bot!"
     )
 
     bot.send_photo(call.message.chat.id, qr_url, caption=caption, reply_markup=markup, parse_mode="HTML")
@@ -1364,6 +1625,22 @@ def user_pays(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith('paid_'))
 def admin_notify(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        bot.send_message(call.message.chat.id, "🚫 You are restricted from using this bot.")
+        return
+
+    existing_vip = vip_requests_col.find_one({"user_id": call.from_user.id, "status": "pending"})
+    if existing_vip:
+        bot.send_message(
+            call.message.chat.id,
+            f"⏳ <b>Aapka VIP request pehle se pending hai!</b>\n\n"
+            f"📦 Plan: {esc(existing_vip.get('label'))} VIP (₹{esc(existing_vip.get('price'))})\n"
+            f"🧾 UTR: <code>{esc(existing_vip.get('utr') or 'Submitted')}</code>\n\n"
+            f"Please Admin ke approve karne ka wait karein — dobara screenshot mat bhejein!",
+            parse_mode="HTML"
+        )
+        return
+
     _, ch_id, mins = call.data.split('_')
     ch_data = channels_col.find_one({"channel_id": int(ch_id)})
     if not ch_data:
@@ -1375,7 +1652,7 @@ def admin_notify(call):
 
     set_user_pay_state(call.from_user.id, {
         "kind": "vip",
-        "awaiting_proof": True,
+        "step": "awaiting_screenshot",
         "ch_id": int(ch_id),
         "mins": int(mins),
         "price": price,
@@ -1388,11 +1665,10 @@ def admin_notify(call):
     )
     bot.send_message(
         call.message.chat.id,
-        f"📸 <b>Send Payment Proof Right Here!</b>\n\n"
+        f"📸 <b>Step 1/2: Send Payment Screenshot Right Here!</b>\n\n"
         f"📦 <b>Selected Plan:</b> {esc(label)} VIP (₹{esc(price)})\n\n"
-        f"👉 Ab apna <b>Payment Screenshot (Photo)</b> seedha isi bot chat me bhejo.\n"
-        f"💡 <i>Agar aapke app me screenshot block hai, toh sirf apna <b>12-digit UTR / Transaction ID</b> aur Payment App ka naam type karke bhej do!</i>\n\n"
-        f"✅ <i>Kisi ko alag se DM karne ki zaroorat nahi hai.</i>",
+        f"👉 Apna <b>Payment Screenshot (Photo)</b> yahan bhejo (jisme Amount aur 12-digit UTR dikh raha ho).\n"
+        f"💡 <i>Agar aapke app me screenshot block hai, toh seedha apna <b>12-digit UTR / UPI Transaction ID</b> type karke bhej do!</i>",
         reply_markup=markup,
         parse_mode="HTML"
     )
@@ -1427,14 +1703,15 @@ def approve_vip_req(call):
             f"(If you are already in the channel, your upgraded plan &amp; batch quota are now active!)",
             parse_mode="HTML"
         )
-        update_admin_msg(call, f"✅ Approved VIP user {u_id} for {label} (Batch quota reset).")
+        update_admin_msg(call, f"✅ Approved VIP user {u_id} for {label} | UTR: {req.get('utr') or 'N/A'}")
     except Exception as e:
         vip_requests_col.update_one({"req_id": req_id}, {"$set": {"status": "pending"}})
         bot.send_message(ADMIN_ID, f"❌ Error approving VIP: {e}")
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('vrej_') and call.from_user.id == ADMIN_ID)
+@bot.callback_query_handler(func=lambda call: (call.data.startswith('vrej_') or call.data.startswith('vban_')) and call.from_user.id == ADMIN_ID)
 def reject_vip_req(call):
     bot.answer_callback_query(call.id)
+    is_ban = call.data.startswith('vban_')
     req_id = call.data.split('_')[1]
     req = vip_requests_col.find_one_and_update(
         {"req_id": req_id, "status": "pending"},
@@ -1447,17 +1724,32 @@ def reject_vip_req(call):
     u_id = int(req["user_id"])
     ch_id = int(req["channel_id"])
     mins = int(req["mins"])
+    if is_ban:
+        banned_users_col.update_one(
+            {"user_id": u_id},
+            {"$set": {"user_id": u_id, "banned_at": datetime.now().timestamp()}},
+            upsert=True
+        )
+        clear_user_pay_state(u_id)
+        try:
+            bot.send_message(u_id, "🚫 Your VIP payment was rejected and your account has been restricted due to fake/duplicate payment proof.")
+        except:
+            pass
+        update_admin_msg(call, f"🚫 Rejected VIP & BANNED user {u_id}.")
+        return
+
     try:
         u_markup = InlineKeyboardMarkup()
-        u_markup.add(InlineKeyboardButton("📸 Re-send Clear Screenshot / UTR Here", callback_data=f"paid_{ch_id}_{mins}"))
+        u_markup.add(InlineKeyboardButton("📸 Re-send Clear Screenshot & UTR", callback_data=f"paid_{ch_id}_{mins}"))
         u_markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
         bot.send_message(
             u_id,
-            "❌ Your VIP payment proof could not be verified (screenshot/UTR unclear or payment not received yet).\n\n"
-            "💡 If you already paid, do NOT pay again — tap below to send a clear screenshot or 12-digit UTR number right here in this bot.",
-            reply_markup=u_markup
+            "❌ Your VIP payment proof could not be verified (UTR/screenshot not matching our bank records).\n\n"
+            "💡 If you genuinely paid, tap below to send a clear screenshot &amp; correct 12-digit UTR right here in this bot.",
+            reply_markup=u_markup,
+            parse_mode="HTML"
         )
-        update_admin_msg(call, f"❌ Rejected VIP payment for user {u_id}.")
+        update_admin_msg(call, f"❌ Rejected VIP payment for user {u_id} | UTR: {req.get('utr') or 'N/A'}")
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Error: {e}")
 
@@ -1494,7 +1786,7 @@ def reject_now(call):
         )
         bot.send_message(
             u_id,
-            "❌ Your payment could not be verified. Please select your plan again via /start and send a clear screenshot or 12-digit UTR directly inside this bot.",
+            "❌ Your payment could not be verified. Please select your plan again via /start and send a clear screenshot & 12-digit UTR inside this bot.",
             reply_markup=u_markup
         )
         update_admin_msg(call, f"❌ Rejected VIP payment for user {u_id}.")
@@ -1616,7 +1908,7 @@ def cb_delete_series(call):
     else:
         bot.edit_message_text("❌ Series already deleted.", call.message.chat.id, call.message.message_id)
 
-# --- USER: BUY EXTRA EPISODES FLOW (UPI IN-BOT PROOF + TELEGRAM STARS) ---
+# --- USER: BUY EXTRA EPISODES FLOW (UPI 2-STEP SCREENSHOT + UTR + TELEGRAM STARS) ---
 
 def show_series_menu(chat_id, user_id, edit_msg_id=None):
     info = get_user_batch_info(user_id)
@@ -1668,16 +1960,22 @@ def show_series_menu(chat_id, user_id, edit_msg_id=None):
 @bot.callback_query_handler(func=lambda call: call.data == "ep_menu")
 def cb_ep_menu(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        return
     show_series_menu(call.message.chat.id, call.from_user.id)
 
 @bot.callback_query_handler(func=lambda call: call.data == "ep_menu_back")
 def cb_ep_menu_back(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        return
     show_series_menu(call.message.chat.id, call.from_user.id, edit_msg_id=call.message.message_id)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('eps_'))
 def cb_select_series(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        return
     s_id = call.data.split('_')[1]
     s_data = series_col.find_one({"series_id": s_id})
     if not s_data:
@@ -1713,10 +2011,31 @@ def cb_select_series(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith('epb_'))
 def cb_buy_batch(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        bot.send_message(call.message.chat.id, "🚫 You are restricted from using this bot.")
+        return
+
     b_id = call.data.split('_')[1]
     b_data = batches_col.find_one({"batch_id": b_id})
     if not b_data:
         bot.send_message(call.message.chat.id, "❌ This episode batch is no longer available.")
+        return
+
+    existing_pending = ep_requests_col.find_one({
+        "user_id": call.from_user.id,
+        "batch_id": b_id,
+        "status": "pending"
+    })
+    if existing_pending:
+        bot.send_message(
+            call.message.chat.id,
+            f"⏳ <b>Is batch ka payment request pehle se pending hai!</b>\n\n"
+            f"📺 Series: {esc(b_data['series_name'])}\n"
+            f"📦 Batch: {esc(b_data['batch_name'])}\n"
+            f"🧾 UTR: <code>{esc(existing_pending.get('utr') or 'Submitted')}</code>\n\n"
+            f"Please Admin ke approve karne ka wait karein — dobara pay mat karna!",
+            parse_mode="HTML"
+        )
         return
 
     info = get_user_batch_info(call.from_user.id)
@@ -1725,10 +2044,16 @@ def cb_buy_batch(call):
     ep_count = len(b_data.get("files", []))
     ep_label = format_ep_count(ep_count)
 
-    # Save last selected batch so even direct screenshot upload works cleanly
+    already_bought = ep_requests_col.find_one({
+        "user_id": call.from_user.id,
+        "batch_id": b_id,
+        "status": "approved"
+    })
+    bought_warn = "\n⚠️ <b>Note:</b> Aap yeh batch pehle hi buy kar chuke hain! Dobara pay karne se pehle upar chat me apne videos check kar lein.\n" if already_bought else ""
+
     set_user_pay_state(call.from_user.id, {
         "kind": "ep",
-        "awaiting_proof": False,
+        "step": "viewed_qr",
         "batch_id": b_id,
         "quoted_price": price,
         "series_name": b_data["series_name"],
@@ -1739,7 +2064,7 @@ def cb_buy_batch(call):
 
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton(f"⭐ Pay {stars_price} Stars (Outside India / Instant)", callback_data=f"stars_ep_{b_id}"))
-    markup.add(InlineKeyboardButton("✅ I Have Paid (Send Screenshot / UTR Here)", callback_data=f"eppaid_{b_id}_{price}"))
+    markup.add(InlineKeyboardButton("✅ I Have Paid (Send Screenshot & UTR)", callback_data=f"eppaid_{b_id}_{price}"))
     markup.add(InlineKeyboardButton("📞 Need Help? Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
     if info["quota_exhausted"] and info["channel_id"]:
         markup.add(InlineKeyboardButton("⬆️ Upgrade VIP for Discount", callback_data=f"vip_menu_{info['channel_id']}"))
@@ -1752,11 +2077,13 @@ def cb_buy_batch(call):
         f"{quota_line}"
         f"💰 <b>India UPI Price:</b> ₹{price}\n"
         f"⭐ <b>Outside India (Stars):</b> {stars_price} Stars (Instant Delivery)\n"
-        f"📲 <b>UPI ID:</b> <code>{esc(UPI_ID)}</code>\n\n"
+        f"📲 <b>UPI ID:</b> <code>{esc(UPI_ID)}</code>"
+        f"{bought_warn}\n\n"
         f"🌍 <b>Outside India (PK / BD / USA)?</b> Tap <b>'⭐ Pay {stars_price} Stars'</b> below for instant auto-delivery!\n\n"
         f"🇮🇳 <b>India UPI Steps (No DM Needed!):</b>\n"
         f"1️⃣ Scan QR or pay ₹{price} on UPI ID above.\n"
-        f"2️⃣ Tap <b>'✅ I Have Paid'</b> below aur apna <b>Payment Screenshot</b> (ya 12-digit <b>UTR Number</b>) seedha <b>yahin isi bot me</b> bhej do!"
+        f"2️⃣ Tap <b>'✅ I Have Paid'</b> below.\n"
+        f"3️⃣ Send your <b>Payment Screenshot</b> &amp; <b>12-digit UTR Number</b> right here in this bot!"
     )
 
     bot.send_photo(call.message.chat.id, qr_url, caption=caption, reply_markup=markup, parse_mode="HTML")
@@ -1764,6 +2091,10 @@ def cb_buy_batch(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith('eppaid_'))
 def cb_ep_paid(call):
     bot.answer_callback_query(call.id)
+    if is_user_banned(call.from_user.id):
+        bot.send_message(call.message.chat.id, "🚫 You are restricted from using this bot.")
+        return
+
     parts = call.data.split('_')
     b_id = parts[1]
     quoted_price = int(parts[2]) if len(parts) > 2 else None
@@ -1774,8 +2105,33 @@ def cb_ep_paid(call):
         return
 
     user = call.from_user
-    info = get_user_batch_info(user.id)
 
+    existing_pending = ep_requests_col.find_one({
+        "user_id": user.id,
+        "batch_id": b_id,
+        "status": "pending"
+    })
+    if existing_pending:
+        bot.send_message(
+            call.message.chat.id,
+            f"⏳ <b>Is episode batch ka request pehle se pending hai!</b>\n\n"
+            f"🧾 UTR: <code>{esc(existing_pending.get('utr') or 'Submitted')}</code>\n"
+            f"Please Admin ke approve karne ka wait karein — baar-baar screenshot mat bhejein!",
+            parse_mode="HTML"
+        )
+        return
+
+    total_pending_ep = ep_requests_col.count_documents({"user_id": user.id, "status": "pending"})
+    if total_pending_ep >= MAX_PENDING_EP_REQUESTS_PER_USER:
+        bot.send_message(
+            call.message.chat.id,
+            f"⏳ Aapke pehle se <b>{total_pending_ep} episode requests pending</b> hain. "
+            f"Pehle unke approve hone ka wait karein, phir naya batch buy karein.",
+            parse_mode="HTML"
+        )
+        return
+
+    info = get_user_batch_info(user.id)
     if quoted_price is not None and quoted_price != info["price"]:
         warn_markup = InlineKeyboardMarkup()
         if info["channel_id"]:
@@ -1794,7 +2150,7 @@ def cb_ep_paid(call):
 
     set_user_pay_state(user.id, {
         "kind": "ep",
-        "awaiting_proof": True,
+        "step": "awaiting_screenshot",
         "batch_id": b_id,
         "quoted_price": info["price"],
         "series_name": b_data["series_name"],
@@ -1806,12 +2162,11 @@ def cb_ep_paid(call):
     )
     bot.send_message(
         call.message.chat.id,
-        f"📸 <b>Send Payment Proof Right Here!</b>\n\n"
+        f"📸 <b>Step 1/2: Send Payment Screenshot Right Here!</b>\n\n"
         f"📺 <b>Series:</b> {esc(b_data['series_name'])}\n"
         f"📦 <b>Batch:</b> {esc(b_data['batch_name'])} (₹{info['price']})\n\n"
-        f"👉 Ab apna <b>Payment Screenshot (Photo)</b> seedha isi bot chat me bhejo.\n"
-        f"💡 <i>Agar aapke app me screenshot block hai, toh sirf apna <b>12-digit UTR / Transaction ID</b> aur Payment App ka naam type karke bhej do!</i>\n\n"
-        f"✅ <i>Kisi ko alag se DM karne ki zaroorat nahi hai.</i>",
+        f"👉 Apna <b>Payment Screenshot (Photo)</b> yahan bhejo (jisme Amount aur 12-digit UTR dikh raha ho).\n"
+        f"💡 <i>Agar aapke app me screenshot block hai, toh seedha apna <b>12-digit UTR / UPI Transaction ID</b> type karke bhej do!</i>",
         reply_markup=markup,
         parse_mode="HTML"
     )
@@ -1872,18 +2227,20 @@ def cb_ep_approve(call):
                 {"$inc": {"discounted_batches_used": 1}}
             )
 
+        utr_info = f" | UTR: {req.get('utr')}" if (req and req.get('utr')) else ""
         update_admin_msg(
             call,
-            f"✅ Approved & sent {ep_label} ({b_data['series_name']} - {b_data['batch_name']}) to user {u_id}."
+            f"✅ Approved & sent {ep_label} ({b_data['series_name']} - {b_data['batch_name']}) to user {u_id}{utr_info}."
         )
     except Exception as e:
         if req:
             ep_requests_col.update_one({"req_id": req["req_id"]}, {"$set": {"status": "pending"}})
         bot.send_message(ADMIN_ID, f"❌ Error sending episodes: {e}")
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('eprej_') and call.from_user.id == ADMIN_ID)
+@bot.callback_query_handler(func=lambda call: (call.data.startswith('eprej_') or call.data.startswith('epban_')) and call.from_user.id == ADMIN_ID)
 def cb_ep_reject(call):
     bot.answer_callback_query(call.id)
+    is_ban = call.data.startswith('epban_')
     parts = call.data.split('_')
 
     if len(parts) == 2:
@@ -1898,27 +2255,44 @@ def cb_ep_reject(call):
         u_id = req["user_id"]
         b_id = req.get("batch_id")
         price = req.get("price")
+        utr_val = req.get("utr")
     else:
         u_id = int(parts[1])
         b_id = None
         price = None
+        utr_val = None
+
+    if is_ban:
+        banned_users_col.update_one(
+            {"user_id": u_id},
+            {"$set": {"user_id": u_id, "banned_at": datetime.now().timestamp()}},
+            upsert=True
+        )
+        clear_user_pay_state(u_id)
+        try:
+            bot.send_message(u_id, "🚫 Your payment was rejected and your account has been restricted due to fake/duplicate payment proof.")
+        except:
+            pass
+        update_admin_msg(call, f"🚫 Rejected Episode & BANNED user {u_id}.")
+        return
 
     try:
         u_markup = InlineKeyboardMarkup()
         if b_id and price is not None:
-            u_markup.add(InlineKeyboardButton("📸 Re-send Clear Screenshot / UTR Here", callback_data=f"eppaid_{b_id}_{price}"))
+            u_markup.add(InlineKeyboardButton("📸 Re-send Clear Screenshot & UTR", callback_data=f"eppaid_{b_id}_{price}"))
         u_markup.add(InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{CONTACT_USERNAME}"))
         bot.send_message(
             u_id,
-            "❌ Your episode batch payment proof could not be verified (screenshot/UTR unclear or payment not received yet).\n\n"
-            "💡 If you already paid, do NOT pay again — tap below to send a clear screenshot or 12-digit UTR number right here in this bot.",
-            reply_markup=u_markup
+            "❌ Your episode batch payment proof could not be verified (UTR/screenshot not matching our bank records).\n\n"
+            "💡 If you genuinely paid, tap below to send a clear screenshot &amp; correct 12-digit UTR right here in this bot.",
+            reply_markup=u_markup,
+            parse_mode="HTML"
         )
-        update_admin_msg(call, f"❌ Rejected episode payment for user {u_id}.")
+        update_admin_msg(call, f"❌ Rejected episode payment for user {u_id} | UTR: {utr_val or 'N/A'}")
     except Exception as e:
         bot.send_message(ADMIN_ID, f"❌ Error: {e}")
 
-# --- USER DIRECT IN-BOT PAYMENT PROOF HANDLERS (PHOTO / DOCUMENT / UTR TEXT) ---
+# --- USER DIRECT IN-BOT PAYMENT PROOF HANDLERS (2-STEP: SCREENSHOT -> 12-DIGIT UTR) ---
 
 @bot.message_handler(
     func=lambda m: m.from_user.id != ADMIN_ID,
@@ -1926,39 +2300,131 @@ def cb_ep_reject(call):
 )
 def handle_user_proof_media(message):
     user = message.from_user
+    if is_user_banned(user.id):
+        return
+
     state = get_user_pay_state(user.id)
     now = datetime.now().timestamp()
 
-    # Accept media if user tapped 'I Have Paid' OR viewed a QR code within the last 2 hours
-    if not state or (not state.get("awaiting_proof") and (now - float(state.get("updated_at", 0)) > 7200)):
+    # If user already uploaded screenshot and is on Step 2 (awaiting UTR), don't accept spam photos
+    if state and state.get("step") == "awaiting_utr":
+        bot.send_message(
+            message.chat.id,
+            "✅ Aapka payment screenshot pehle hi save ho chuka hai!\n\n"
+            "🔢 Ab bas is payment ka <b>12-digit UTR / UPI Transaction ID</b> number type karke bhejo (Example: <code>634983085614</code>).",
+            parse_mode="HTML"
+        )
+        return
+
+    # Accept screenshot if user tapped 'I Have Paid' OR viewed QR within last 2 hours
+    valid_step = state and (
+        state.get("step") == "awaiting_screenshot"
+        or (state.get("step") == "viewed_qr" and (now - float(state.get("updated_at", 0)) <= 7200))
+    )
+    if not valid_step:
+        # Check if user already has a pending request and is trying to spam screenshots
+        has_p_vip = vip_requests_col.find_one({"user_id": user.id, "status": "pending"})
+        has_p_ep = ep_requests_col.find_one({"user_id": user.id, "status": "pending"})
+        if has_p_vip or has_p_ep:
+            bot.send_message(
+                message.chat.id,
+                "⏳ <b>Aapka payment request pehle se pending hai!</b>\n"
+                "Admin verify karte hi aapka link/episodes yahin bhej denge. Please baar-baar screenshot mat bhejein.",
+                parse_mode="HTML"
+            )
+            return
+
         markup = InlineKeyboardMarkup()
         first_ch = channels_col.find_one({})
         if first_ch:
-            markup.add(InlineKeyboardButton(f"👑 Select VIP Plan", callback_data=f"vip_menu_{first_ch['channel_id']}"))
+            markup.add(InlineKeyboardButton("👑 Select VIP Plan", callback_data=f"vip_menu_{first_ch['channel_id']}"))
         markup.add(InlineKeyboardButton("🎬 Select Extra Episodes", callback_data="ep_menu"))
         bot.send_message(
             message.chat.id,
-            "👇 Pehle neeche se apna <b>VIP Plan</b> ya <b>Extra Episode Batch</b> select karo, phir apna payment screenshot yahan bhejo:",
+            "👇 Pehle neeche se apna <b>VIP Plan</b> ya <b>Extra Episode Batch</b> select karo, phir screenshot aur UTR bhejo:",
             reply_markup=markup,
             parse_mode="HTML"
         )
         return
 
+    # Block immediately if user already has a pending request for this item
+    if state.get("kind") == "vip":
+        if vip_requests_col.find_one({"user_id": user.id, "status": "pending"}):
+            clear_user_pay_state(user.id)
+            bot.send_message(message.chat.id, "⏳ Aapka VIP request pehle se pending hai! Please Admin ke approve karne ka wait karein.")
+            return
+    elif state.get("kind") == "ep":
+        if ep_requests_col.find_one({"user_id": user.id, "batch_id": state.get("batch_id"), "status": "pending"}):
+            clear_user_pay_state(user.id)
+            bot.send_message(message.chat.id, "⏳ Is episode batch ka request pehle se pending hai! Please Admin ke approve karne ka wait karein.")
+            return
+
     if message.photo:
         proof_type = "photo"
         proof_file_id = message.photo[-1].file_id
-        proof_text = message.caption or ""
+        raw_uid = getattr(message.photo[-1], "file_unique_id", "")
+        proof_caption = message.caption or ""
     elif message.document:
         proof_type = "document"
         proof_file_id = message.document.file_id
-        proof_text = message.caption or ""
+        raw_uid = getattr(message.document, "file_unique_id", "")
+        proof_caption = message.caption or ""
     else:
         return
 
-    if state.get("kind") == "vip":
-        submit_vip_proof(user, message.chat.id, state, proof_type, proof_file_id, proof_text)
-    elif state.get("kind") == "ep":
-        submit_ep_proof(user, message.chat.id, state, proof_type, proof_file_id, proof_text)
+    proof_unique_id, proof_sha256 = get_media_fingerprint(proof_file_id, raw_uid)
+
+    # Check duplicate screenshot BEFORE moving to Step 2
+    dup_media = find_duplicate_media(user.id, proof_unique_id, proof_sha256)
+    if dup_media:
+        if dup_media[0] == "rejected":
+            bot.send_message(message.chat.id, "🚫 Yeh screenshot pehle reject ho chuka hai. Please naya aur clear payment screenshot bhejein.")
+        else:
+            clear_user_pay_state(user.id)
+            bot.send_message(
+                message.chat.id,
+                "🚫 <b>Duplicate Screenshot Blocked!</b>\n\n"
+                "Yeh payment screenshot pehle hi submit / use ho chuka hai. Ek payment se sirf ek hi order approve hota hai.",
+                parse_mode="HTML"
+            )
+        return
+
+    # If user already typed the 12-digit UTR in the screenshot caption, finalize right away!
+    caption_utr = extract_utr(proof_caption)
+    if caption_utr:
+        if state.get("kind") == "vip":
+            finalize_vip_proof(user, message.chat.id, state, caption_utr, proof_type, proof_file_id, proof_unique_id, proof_sha256, proof_caption)
+        elif state.get("kind") == "ep":
+            finalize_ep_proof(user, message.chat.id, state, caption_utr, proof_type, proof_file_id, proof_unique_id, proof_sha256, proof_caption)
+        return
+
+    # Save screenshot & move to Step 2 (mandatory 12-digit UTR)
+    new_state = dict(state)
+    new_state.pop("_id", None)
+    new_state.update({
+        "step": "awaiting_utr",
+        "proof_type": proof_type,
+        "proof_file_id": proof_file_id,
+        "proof_unique_id": proof_unique_id,
+        "proof_sha256": proof_sha256,
+        "proof_text": proof_caption
+    })
+    set_user_pay_state(user.id, new_state)
+
+    markup = InlineKeyboardMarkup().add(
+        InlineKeyboardButton("❌ Cancel", callback_data="cancel_pay")
+    )
+    bot.send_message(
+        message.chat.id,
+        "✅ <b>Screenshot mil gaya!</b>\n\n"
+        "🔢 <b>Step 2/2: 12-Digit UTR Number Bhejo</b>\n"
+        "Ab is payment ka <b>12-digit UTR / UPI Transaction ID</b> type karke bhejo (Example: <code>634983085614</code>):\n\n"
+        "• <b>GPay:</b> UPI transaction ID\n"
+        "• <b>PhonePe / FamPay:</b> UTR\n"
+        "• <b>Paytm:</b> UPI Ref No",
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
 
 @bot.message_handler(
     func=lambda m: m.from_user.id != ADMIN_ID and not (m.text or '').startswith('/'),
@@ -1966,28 +2432,63 @@ def handle_user_proof_media(message):
 )
 def handle_user_proof_text(message):
     user = message.from_user
+    if is_user_banned(user.id):
+        return
+
     state = get_user_pay_state(user.id)
     text_clean = (message.text or "").strip()
-
-    if state and state.get("awaiting_proof"):
-        if state.get("kind") == "vip":
-            submit_vip_proof(user, message.chat.id, state, "text", None, text_clean)
-            return
-        elif state.get("kind") == "ep":
-            submit_ep_proof(user, message.chat.id, state, "text", None, text_clean)
-            return
-
-    # If user didn't tap "I Have Paid" yet, check if they sent a 10+ digit UTR number right after viewing QR
-    digits_only = re.sub(r'\D', '', text_clean)
     now = datetime.now().timestamp()
-    if state and len(digits_only) >= 10 and (now - float(state.get("updated_at", 0)) <= 7200):
-        if state.get("kind") == "vip":
-            submit_vip_proof(user, message.chat.id, state, "text", None, text_clean)
-            return
-        elif state.get("kind") == "ep":
-            submit_ep_proof(user, message.chat.id, state, "text", None, text_clean)
+
+    # Step 2: User sent UTR after uploading screenshot
+    if state and state.get("step") == "awaiting_utr":
+        utr = extract_utr(text_clean)
+        if not utr:
+            bot.send_message(
+                message.chat.id,
+                "❌ <b>Valid 12-digit UTR nahi mila!</b>\n\n"
+                "Please sirf apna <b>12-digit UPI Transaction ID / UTR number</b> bhejo (Example: <code>634983085614</code>).\n"
+                "<i>(GPay/PhonePe/Paytm/FamPay ki Transaction History me yeh 12-digit number mil jayega.)</i>",
+                parse_mode="HTML"
+            )
             return
 
+        if state.get("kind") == "vip":
+            finalize_vip_proof(
+                user, message.chat.id, state, utr,
+                state.get("proof_type"), state.get("proof_file_id"),
+                state.get("proof_unique_id"), state.get("proof_sha256"),
+                text_clean
+            )
+        elif state.get("kind") == "ep":
+            finalize_ep_proof(
+                user, message.chat.id, state, utr,
+                state.get("proof_type"), state.get("proof_file_id"),
+                state.get("proof_unique_id"), state.get("proof_sha256"),
+                text_clean
+            )
+        return
+
+    # Step 1 fallback: User sent 12-digit UTR directly (when UPI app blocks screenshots)
+    if state and (
+        state.get("step") == "awaiting_screenshot"
+        or (state.get("step") == "viewed_qr" and (now - float(state.get("updated_at", 0)) <= 7200))
+    ):
+        utr = extract_utr(text_clean)
+        if utr:
+            if state.get("kind") == "vip":
+                finalize_vip_proof(user, message.chat.id, state, utr, "text", None, "", "", text_clean)
+            elif state.get("kind") == "ep":
+                finalize_ep_proof(user, message.chat.id, state, utr, "text", None, "", "", text_clean)
+            return
+        elif state.get("step") == "awaiting_screenshot":
+            bot.send_message(
+                message.chat.id,
+                "📸 Please apna <b>Payment Screenshot (Photo)</b> bhejo — ya agar screenshot block hai, toh exact <b>12-digit UTR number</b> type karke bhejo (Example: <code>634983085614</code>).",
+                parse_mode="HTML"
+            )
+            return
+
+    # Default menu prompt
     markup = InlineKeyboardMarkup()
     first_ch = channels_col.find_one({})
     if first_ch:
@@ -1996,7 +2497,7 @@ def handle_user_proof_text(message):
     markup.add(InlineKeyboardButton("🎬 Buy Extra Episodes", callback_data="ep_menu"))
     bot.send_message(
         message.chat.id,
-        "👇 Please choose an option below (ya agar aapne abhi pay kiya hai, toh apna plan select karke <b>'✅ I Have Paid'</b> dabao aur screenshot/UTR yahan bhejo):",
+        "👇 Please choose an option below (ya agar aapne pay kiya hai, toh apna plan/batch select karke <b>'✅ I Have Paid'</b> dabao):",
         reply_markup=markup,
         parse_mode="HTML"
     )
